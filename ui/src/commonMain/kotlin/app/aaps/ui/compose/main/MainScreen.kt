@@ -78,6 +78,7 @@ import app.aaps.ui.compose.maintenance.MaintenanceDialogs
 import app.aaps.ui.compose.maintenance.MaintenanceViewModel
 import app.aaps.ui.compose.manageSheet.ManageSheetState
 import app.aaps.ui.compose.manageSheet.ManageViewModel
+import app.aaps.ui.compose.overview.CompactTopBar
 import app.aaps.ui.compose.overview.EatReminderBanner
 import app.aaps.ui.compose.overview.OverviewScreen
 import app.aaps.ui.compose.overview.chips.ChipsViewModel
@@ -86,6 +87,7 @@ import app.aaps.ui.compose.overview.statusLights.StatusViewModel
 import app.aaps.ui.compose.quickLaunch.QuickLaunchAction
 import app.aaps.ui.compose.quickLaunch.QuickLaunchToolbar
 import app.aaps.ui.compose.quickLaunch.ResolvedQuickLaunchItem
+import app.aaps.ui.compose.scenes.ActiveSceneBanner
 import app.aaps.ui.compose.scenesSheet.ScenesBottomSheet
 import app.aaps.ui.compose.scenesSheet.ScenesViewModel
 import app.aaps.ui.compose.treatmentsSheet.TreatmentBottomSheet
@@ -364,6 +366,21 @@ fun MainScreen(
                             // The "time to eat" bar is shown on every home, not only on the Overview: on an
                             // iPhone the in-app bar is the only place with Stop and +5 min.
                             Column(modifier = Modifier.fillMaxSize()) {
+                                // A scene that ran out stays in the EXPIRED state until it is closed, so its
+                                // banner offers Close. The dashboard homes had no banner, so an ended scene could
+                                // never be closed there and the scene list kept showing it as running. Only the
+                                // ended scene is shown here: the homes show a running scene in their own way.
+                                if (sceneExpired) {
+                                    ActiveSceneBanner(
+                                        activeState = activeSceneState,
+                                        expired = true,
+                                        chainTargetName = activeSceneChainTargetName,
+                                        onEndClick = { mainViewModel.requestSceneDeactivation() },
+                                        onDismiss = { mainViewModel.dismissExpiredScene() },
+                                        endEnabled = masterReachable,
+                                        formatDuration = mainViewModel::formatDuration
+                                    )
+                                }
                                 EatReminderBanner(
                                     state = eatReminderState,
                                     onStop = mainViewModel::stopEatReminder,
@@ -379,21 +396,17 @@ fun MainScreen(
                     } else {
                     OverviewScreen(
                         profileName = uiState.profileName,
-                        profilePsId = uiState.profilePsId,
                         isProfileModified = uiState.isProfileModified,
                         profileProgress = uiState.profileProgress,
                         tempTargetText = uiState.tempTargetText,
                         tempTargetState = uiState.tempTargetState,
                         tempTargetProgress = uiState.tempTargetProgress,
                         tempTargetReason = uiState.tempTargetReason,
-                        tempTargetRecordId = uiState.tempTargetRecordId,
                         runningMode = uiState.runningMode,
                         runningModeText = uiState.runningModeText,
                         runningModeRemaining = uiState.runningModeRemaining,
                         runningModeRecordId = uiState.runningModeRecordId,
-                        tbrState = uiState.tbrState,
-                        tbrText = uiState.tbrText,
-                        tbrProgress = uiState.tbrProgress,
+                        insulinNow = uiState.insulinNow,
                         smbState = uiState.smbState,
                         isSimpleMode = uiState.isSimpleMode,
                         calcProgress = calcProgress,
@@ -414,6 +427,10 @@ fun MainScreen(
                         sceneExpired = sceneExpired,
                         activeSceneChainTargetName = activeSceneChainTargetName,
                         onEndScene = { mainViewModel.requestSceneDeactivation() },
+                        onOpenScenes = {
+                            scenesViewModel.refreshState()
+                            showAutomationSheet = true
+                        },
                         onDismissScene = { mainViewModel.dismissExpiredScene() },
                         endSceneEnabled = masterReachable,
                         commandsAllowed = masterOrPairedClient,
@@ -439,19 +456,23 @@ fun MainScreen(
                         isPumpCommunicating = isPumpCommunicating,
                         onStopBolus = onStopBolus,
                         onStackedLayout = { overviewStacked = it },
-                        // While the full bar is hidden the menu button stays, left of the profile pill.
-                        // A tap opens the menu and shows the bar again behind it (in preview mode all the bars):
-                        // when the menu closes, search and settings are there, which reminds where they live.
+                        // While the full bar is hidden the menu button stays left of the profile pill, and the
+                        // settings button right of it: the bar's gear is the only way to the settings.
+                        // A tap on the menu opens the menu and shows the bar again behind it (in preview mode all the
+                        // bars): when the menu closes, search and settings are there, which reminds where they live.
                         // The menu still takes one tap. The bar comes after the menu is open: shown at the tap,
                         // it stopped the menu opening.
-                        onCompactMenuClick = if (!topBarShown) {
-                            {
-                                scope.launch {
-                                    drawerState.open()
-                                    if (inPreviewMode) chromeVisible = true else topBarHidden = false
-                                    onMenuClick()
-                                }
-                            }
+                        compactTopBar = if (!topBarShown) {
+                            CompactTopBar(
+                                onMenuClick = {
+                                    scope.launch {
+                                        drawerState.open()
+                                        if (inPreviewMode) chromeVisible = true else topBarHidden = false
+                                        onMenuClick()
+                                    }
+                                },
+                                onSettingsClick = { onNavigate(NavigationRequest.Element(ElementType.SETTINGS)) }
+                            )
                         } else null
                     )
                     }
@@ -566,7 +587,6 @@ fun MainScreen(
                             onSearchQueryChange = onSearchQueryChange,
                             onSearchClear = onSearchClear,
                             onSearchActiveChange = onSearchActiveChange,
-                            isSimpleMode = uiState.isSimpleMode,
                             // Guard against transient 0 heights during AnimatedVisibility exit:
                             // the resulting contentPadding invalidation can schedule a remeasure
                             // on a node that's losing its owner — crashes in dispatchDraw.
@@ -618,7 +638,8 @@ fun MainScreen(
                             },
                             // Total drives nav-button visibility (button stays visible whenever
                             // scenes/automation exist, even if currently un-activatable).
-                            automationTotal = automationState.items.size + automationState.sceneItems.size,
+                            // The scene card counts too: with no scene in the list, the sheet still starts the Ongoing one
+                            automationTotal = automationState.items.size + automationState.sceneItems.size + (if (automationState.sceneCard != null) 1 else 0),
                             pumpSetupPlugin = pumpSetupPlugin,
                             bgSetupPlugin = bgSetupPlugin,
                             bgQualityBadgeIcon = bgQualityBadgeIcon,
@@ -716,7 +737,13 @@ fun MainScreen(
             onItemClick = { item -> mainViewModel.requestAutomationConfirmation(item.eventId) },
             sceneItems = automationState.sceneItems,
             onSceneClick = { sceneId -> mainViewModel.requestSceneConfirmation(sceneId) },
-            onEditScenesClick = { onNavigate(NavigationRequest.Element(ElementType.SCENE_MANAGEMENT)) }
+            onEditScenesClick = { onNavigate(NavigationRequest.Element(ElementType.SCENE_MANAGEMENT)) },
+            sceneCard = automationState.sceneCard,
+            formatTarget = scenesViewModel::formatTarget,
+            formatTime = scenesViewModel::formatTime,
+            now = scenesViewModel::now,
+            onApplySceneChange = mainViewModel::requestSceneChange,
+            onEndScene = mainViewModel::requestSceneDeactivation
         )
     }
 

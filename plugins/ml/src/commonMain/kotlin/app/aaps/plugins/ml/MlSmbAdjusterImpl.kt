@@ -10,8 +10,16 @@ import app.aaps.core.interfaces.aps.ml.MlSmbValue
 import app.aaps.core.interfaces.concurrent.aapsIoDispatcher
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
+import app.aaps.core.interfaces.notifications.NotificationId
+import app.aaps.core.interfaces.notifications.NotificationManager
+import app.aaps.core.interfaces.resources.TextResolver
 import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.plugins.ml.aimi.AimiTrialStatus
+import app.aaps.plugins.ml.aimi.AimiTrialTexts
+import app.aaps.plugins.ml.aimi.MlAimiPath
+import app.aaps.plugins.ml.aimi.MlAimiTrial
+import app.aaps.plugins.ml.aimi.PreferenceAimiTrialStore
 import app.aaps.plugins.ml.compose.MlModelHost
 import app.aaps.plugins.ml.kernel.platformAimiMlKernel
 import app.aaps.plugins.ml.keys.MlBooleanKey
@@ -19,7 +27,8 @@ import app.aaps.plugins.ml.keys.MlStringKey
 import app.aaps.plugins.ml.residual.MlResidualModelHolder
 import app.aaps.plugins.ml.residual.MlResidualPath
 import app.aaps.plugins.ml.residual.MlResidualShadowEvaluator
-import app.aaps.plugins.ml.residual.MlSmbContextCoverage
+import app.aaps.plugins.ml.residual.ResidualHost
+import app.aaps.plugins.ml.residual.MlContextCoverage
 import app.aaps.plugins.ml.residual.MlSmbTrainingStatus
 import app.aaps.plugins.ml.serving.MlModelFolder
 import app.aaps.plugins.ml.serving.MlServingStatus
@@ -35,9 +44,6 @@ import app.aaps.plugins.ml.training.MlTrainingRecord
 import app.aaps.plugins.ml.training.MlTrainingWorker
 import app.aaps.plugins.ml.training.PreferenceMlTrainingState
 import app.aaps.plugins.ml.training.platformSecureSeed
-import app.aaps.plugins.ml.value.MlShadowEvaluator
-import app.aaps.plugins.ml.value.MlValueModelHolder
-import app.aaps.plugins.ml.value.MlValuePath
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -53,8 +59,9 @@ import kotlinx.datetime.TimeZone
  *   user turned on, when the switch `aimi_ml_smb_adjustment` is on ([MlResidualPath]); else null,
  *   and OpenAPS SMB keeps its own SMB. The tick also drives the training and the silent evaluation
  *   of the OpenAPS SMB model.
- * - [predictValue] (VALUE, AIMI) answers with the registry model when the switch
- *   `aimi_ml_aimi_inference` is on ([MlValuePath]); else null, and AIMI keeps its TFLite value.
+ * - [predictValue] (AIMI) answers with the TFLite value of AIMI corrected by the small adjustment of
+ *   the AIMI RESIDUAL model (spec 7 D7-18), when the switch `aimi_ml_aimi_inference` is on
+ *   ([MlAimiPath]); else null, and AIMI keeps its TFLite value. Only an ACTIVE answer is used by AIMI.
  */
 @ContributesBinding(AppScope::class)
 @SingleIn(AppScope::class)
@@ -68,9 +75,35 @@ class MlSmbAdjusterImpl(
     private val preferences: Preferences,
     private val modelFolder: MlModelFolder,
     regimeEventSource: MlRegimeEventSource,
+    private val notificationManager: NotificationManager,
+    private val rh: TextResolver,
 ) : MlSmbAdjuster {
 
     private val scope = CoroutineScope(SupervisorJob() + aapsIoDispatcher)
+
+    /** Spec 7 D7-19: the user lets an AIMI model be used directly (expert switch, with the AIMI switch on). */
+    private fun isTrialAllowed(): Boolean = plugin.isAimiInferenceOn() && preferences.get(MlBooleanKey.AimiDirectTrial)
+
+    /**
+     * Spec 7 D7-19: the AIMI direct trial and its automatic stops. A stop posts a notification with the
+     * reason; the model is kept.
+     */
+    private val trial = MlAimiTrial(
+        store = PreferenceAimiTrialStore(preferences),
+        history = historySource,
+        scope = scope,
+        now = { dateUtil.now() },
+        isAllowed = { isTrialAllowed() },
+        outcomeStopsOn = { preferences.get(MlBooleanKey.AimiTrialOutcomeStops) },
+        notify = { stop ->
+            notificationManager.post(
+                NotificationId.AIMI_ML_TRIAL_STOPPED,
+                rh.gs(MlStrings.ml_trial_stopped_notification, rh.gs(AimiTrialTexts.reason(stop))),
+            )
+        },
+        log = { aapsLogger.debug(LTag.APS, it) },
+        logError = { aapsLogger.error(LTag.APS, it) },
+    )
 
     private val capture = MlCapture(
         store = store,
@@ -84,11 +117,13 @@ class MlSmbAdjusterImpl(
     )
 
     /**
-     * The VALUE path of AIMI. The model file store and the kernel are made here, not injected: their
-     * types live in `:plugins:aimi-learning` and in this module, which the app graph does not see.
-     * Both are made on the worker, at the first load ([modelFolder] may touch the disk).
+     * The registry and the model files of the AIMI host (RESIDUAL models, spec 7 D7-18). The model
+     * file store and the kernel are made here, not injected: their types live in
+     * `:plugins:aimi-learning` and in this module, which the app graph does not see. Both are made on
+     * the worker, at the first load ([modelFolder] may touch the disk).
      */
-    private val holder = MlValueModelHolder(
+    private val holder = MlResidualModelHolder(
+        host = ResidualHost.AIMI,
         store = { platformModelFileStore(modelFolder.location()) },
         kernel = { platformAimiMlKernel() },
         binding = PreferenceActiveModelBinding(preferences),
@@ -97,6 +132,8 @@ class MlSmbAdjusterImpl(
         now = { dateUtil.now() },
         log = { aapsLogger.debug(LTag.APS, it) },
         logError = { aapsLogger.error(LTag.APS, it) },
+        keepUnderVeto = { isTrialAllowed() },
+        keepLoadedIds = { setOfNotNull(trial.modelId()) },
     )
 
     /** The training events of both hosts, for the status screen ([readTrainingLog]). */
@@ -106,7 +143,7 @@ class MlSmbAdjusterImpl(
     private val trainingState = PreferenceMlTrainingState.forAimi(preferences)
 
     /**
-     * The training of the AIMI VALUE model on the phone (lot C). Driven by the AIMI tick: the tick
+     * The training of the AIMI RESIDUAL model on the phone (lot C, spec 7 D7-18). Driven by the AIMI tick: the tick
      * only posts a check, the work runs on [scope]. A new model enters the registry as a SHADOW
      * challenger, so it never changes a dose by itself.
      */
@@ -125,24 +162,29 @@ class MlSmbAdjusterImpl(
         log = { aapsLogger.debug(LTag.APS, it) },
         logError = { aapsLogger.error(LTag.APS, it) },
         events = trainingLog,
+        trialRunning = { trial.modelId() != null },
+        protectedModelIds = { setOfNotNull(trial.modelId(), holder.snapshot().registry?.active?.modelId) },
     )
 
     /**
      * The silent evaluation of the AIMI challenger (lot E). Driven by the AIMI tick like the training:
      * the tick only posts a check, at most every few hours, and the work runs on [scope]. It records
      * the shadow evidence and makes a model READY when the promotion rule passes, always through
-     * [holder], the only registry writer of the VALUE path. It never makes a model ACTIVE.
+     * [holder], the only registry writer of the AIMI host. It never makes a model ACTIVE.
      */
-    private val shadowEvaluator = MlShadowEvaluator(
+    private val shadowEvaluator = MlResidualShadowEvaluator(
         samples = store,
         history = historySource,
         holder = holder,
         isPluginEnabled = { plugin.isEnabled() },
-        oldestUnwrittenTickMs = { capture.oldestUnwrittenTickMs(MlShadowEvaluator.HOST) },
+        oldestUnwrittenTickMs = { capture.oldestUnwrittenTickMs(ResidualHost.AIMI.hostId) },
         scope = scope,
         now = { dateUtil.now() },
         log = { aapsLogger.debug(LTag.APS, it) },
         logError = { aapsLogger.error(LTag.APS, it) },
+        directTrial = { isTrialAllowed() },
+        timeZone = { TimeZone.currentSystemDefault() },
+        onDailyErrors = { modelId, errors -> trial.setDailyErrors(modelId, errors) },
     )
 
     /**
@@ -151,6 +193,7 @@ class MlSmbAdjusterImpl(
      * is [MlStringKey.SmbActiveModel], not the one of AIMI.
      */
     private val residualHolder = MlResidualModelHolder(
+        host = ResidualHost.OPENAPS_SMB,
         store = { platformModelFileStore(modelFolder.location()) },
         kernel = { platformAimiMlKernel() },
         binding = PreferenceActiveModelBinding(preferences, MlStringKey.SmbActiveModel),
@@ -197,7 +240,7 @@ class MlSmbAdjusterImpl(
         history = historySource,
         holder = residualHolder,
         isPluginEnabled = { plugin.isEnabled() },
-        oldestUnwrittenTickMs = { capture.oldestUnwrittenTickMs(MlResidualShadowEvaluator.HOST) },
+        oldestUnwrittenTickMs = { capture.oldestUnwrittenTickMs(ResidualHost.OPENAPS_SMB.hostId) },
         scope = scope,
         now = { dateUtil.now() },
         log = { aapsLogger.debug(LTag.APS, it) },
@@ -215,19 +258,22 @@ class MlSmbAdjusterImpl(
         logError = { aapsLogger.error(LTag.APS, it) },
     )
 
-    private val valuePath = MlValuePath(
+    private val valuePath = MlAimiPath(
         holder = holder,
-        context = tickContext,
+        facts = tickContext,
+        coverage = MlContextCoverage(hostId = ResidualHost.AIMI.hostId, store = store, scope = scope, logError = { aapsLogger.error(LTag.APS, it) }),
         isInferenceOn = { plugin.isAimiInferenceOn() },
         timeZone = { TimeZone.currentSystemDefault() },
         log = { aapsLogger.debug(LTag.APS, it) },
+        trialModelId = { trial.modelId() },
+        onDirect = { tickMs, valueU -> trial.recordDirect(tickMs, valueU) },
     )
 
     /** The OpenAPS SMB serving path (spec 6, RESIDUAL mode). */
     private val residualPath = MlResidualPath(
         holder = residualHolder,
         facts = tickContext,
-        coverage = MlSmbContextCoverage(store = store, scope = scope, logError = { aapsLogger.error(LTag.APS, it) }),
+        coverage = MlContextCoverage(hostId = ResidualHost.OPENAPS_SMB.hostId, store = store, scope = scope, logError = { aapsLogger.error(LTag.APS, it) }),
         isSwitchOn = { plugin.isSmbAdjustmentOn() },
         timeZone = { TimeZone.currentSystemDefault() },
         log = { aapsLogger.debug(LTag.APS, it) },
@@ -248,13 +294,14 @@ class MlSmbAdjusterImpl(
     }
 
     /**
-     * VALUE mode (spec 7 section 2.1). Asks [MlValuePath] for the answer of the tick (memory only),
+     * AIMI (spec 7 section 2.1 and D7-18). Asks [MlAimiPath] for the answer of the tick (memory only),
      * then records the tick with what decided its dose. [MlCapture.record] keeps one sample per tick
      * and host, so a host that calls both functions on one tick gives one sample. Never throws.
      */
     override fun predictValue(request: MlSmbRequest): MlSmbValue? {
         val answer = runCatching { valuePath.answer(request, dateUtil.now()) }.getOrNull()
         capture.record(request, answer?.decision ?: MlTickDecision.BASELINE)
+        runCatching { trial.onTick(request.bgMgdl, dateUtil.now()) }.onFailure { logTickFailure("direct trial", it) }
         runCatching { trainer.onTick(dateUtil.now()) }.onFailure { logTickFailure("training", it) }
         runCatching { shadowEvaluator.onTick(dateUtil.now()) }.onFailure { logTickFailure("silent evaluation", it) }
         return answer?.value
@@ -351,4 +398,22 @@ class MlSmbAdjusterImpl(
 
     override fun reportFinal(hostId: String, timestamp: Long, finalSmbU: Double?) =
         capture.recordFinal(hostId, timestamp, finalSmbU)
+
+    /** Spec 7 D7-19: the reference of the tick, stored with the sample and paired with a direct answer. Never throws. */
+    override fun reportReference(hostId: String, timestamp: Long, referenceSmbU: Double?) {
+        capture.recordReference(hostId, timestamp, referenceSmbU)
+        if (hostId == ResidualHost.AIMI.hostId) runCatching { trial.recordReference(timestamp, referenceSmbU) }
+    }
+
+    /**
+     * Spec 7 D7-19: the user turns [modelId] on for a direct trial ("Use now"). Reads 14 days of
+     * glucose: call it off the main thread, never from the tick.
+     */
+    internal suspend fun startTrial(modelId: String): MlAimiTrial.StartResult = scope.async { trial.start(modelId) }.await()
+
+    /** Spec 7 D7-19: the user ends the direct trial. The model is kept. */
+    internal fun stopTrial() = trial.stopByUser()
+
+    /** Spec 7 D7-19: the direct trial for the status screen. Memory and settings only. */
+    internal fun readTrialStatus(): AimiTrialStatus = trial.status()
 }

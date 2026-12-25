@@ -5,6 +5,7 @@ import app.aaps.core.nssdk.localmodel.treatment.EventType
 import app.aaps.core.nssdk.localmodel.treatment.NSBolus
 import app.aaps.core.nssdk.localmodel.treatment.NSBolusWizard
 import app.aaps.core.nssdk.localmodel.treatment.NSCarbs
+import app.aaps.core.nssdk.localmodel.treatment.NSDailyPhysio
 import app.aaps.core.nssdk.localmodel.treatment.NSEffectiveProfileSwitch
 import app.aaps.core.nssdk.localmodel.treatment.NSExtendedBolus
 import app.aaps.core.nssdk.localmodel.treatment.NSOfflineEvent
@@ -31,6 +32,9 @@ fun String.toNSTreatment(): NSTreatment? =
     nsSdkJson.decodeFromString(RemoteTreatment.serializer(), this).toTreatment()
 
 internal fun RemoteTreatment.toTreatment(): NSTreatment? {
+    // The daily physiology summary is sent for readers outside the loop. It is never read back: it
+    // must not become a treatment or a therapy event of a phone, whatever other fields it carries.
+    if (eventType == EventType.AIMI_DAILY_PHYSIO) return null
     val treatmentTimestamp = timestamp()
     when {
         insulin != null && insulin > 0                                     ->
@@ -201,8 +205,7 @@ internal fun RemoteTreatment.toTreatment(): NSTreatment? {
             this.originalCustomizedName ?: return null
             this.originalTimeshift ?: return null
             this.originalPercentage ?: return null
-            this.originalDuration ?: return null
-            this.originalEnd ?: return null
+            // No originalDuration and originalEnd needed: an EPS has no duration, and a later AAPS can stop sending them
 
             return NSEffectiveProfileSwitch(
                 date = treatmentTimestamp,
@@ -226,13 +229,13 @@ internal fun RemoteTreatment.toTreatment(): NSTreatment? {
                 originalCustomizedName = this.originalCustomizedName,
                 originalTimeshift = this.originalTimeshift,
                 originalPercentage = this.originalPercentage,
-                originalDuration = this.originalDuration,
-                originalEnd = this.originalEnd,
+                originalDuration = 0L,
+                originalEnd = treatmentTimestamp,
                 iCfg = this.iCfg.toNSICfg()
             )
         }
 
-        eventType == EventType.PROFILE_SWITCH                              -> {
+        eventType == EventType.PROFILE_SWITCH                             -> {
             if (treatmentTimestamp == 0L) return null
             this.profile ?: return null
             val durationInMilliseconds = this.durationInMilliseconds ?: this.duration?.let { this.duration.minutes.inWholeMilliseconds } ?: 0L
@@ -614,6 +617,29 @@ internal fun NSTreatment.toRemoteTreatment(): RemoteTreatment? =
             mode = mode.name,
             autoForced = autoForced,
             reasons = reasons
+        )
+
+        is NSDailyPhysio            -> RemoteTreatment(
+            date = date,
+            device = device,
+            identifier = identifier,
+            utcOffset = utcOffset,
+            isValid = isValid,
+            eventType = eventType,
+            enteredBy = enteredBy,
+            app = app,
+            localDate = localDate,
+            nightStart = nightStart,
+            nightEnd = nightEnd,
+            nightFromSleep = nightFromSleep,
+            nightHrMean = nightHrMean,
+            nightHrMin = nightHrMin,
+            nightHrMax = nightHrMax,
+            nightHrMinutes = nightHrMinutes,
+            steps = steps,
+            sleepMinutes = sleepMinutes,
+            hrvMs = hrvMs,
+            hrvMetric = hrvMetric
         )
 
         is NSExtendedBolus          ->

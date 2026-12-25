@@ -181,6 +181,7 @@ import app.aaps.plugins.aps.openAPSAIMI.compose.isSpecialBasalMode
 import app.aaps.plugins.aps.openAPSAIMI.compose.AimiEssentialsLive
 import app.aaps.plugins.aps.openAPSAIMI.compose.AimiEssentialsContent
 import app.aaps.plugins.aps.openAPSAIMI.compose.AimiPreferenceTree
+import app.aaps.plugins.aps.openAPSAIMI.compose.aimiPregnancyDashboard
 import app.aaps.plugins.aps.openAPSAIMI.compose.AimiSettingsAuditScreen
 import app.aaps.plugins.aps.openAPSAIMI.report.ReportRepository
 import app.aaps.plugins.aps.openAPSAIMI.report.ai.ReportAiBackend
@@ -194,6 +195,8 @@ import app.aaps.plugins.aps.openAPSAIMI.report.ui.ReportPdfActions
 import app.aaps.plugins.aps.openAPSAIMI.report.pdf.ReportPdfExport
 import app.aaps.plugins.aps.openAPSAIMI.report.pdf.ReportPdfExporter
 import kotlinx.datetime.atStartOfDayIn
+import kotlinx.datetime.toLocalDateTime
+import kotlin.time.Instant
 import app.aaps.plugins.aps.openAPSAIMI.compose.AimiNightGrowthStateScreen
 import app.aaps.plugins.aps.openAPSAIMI.compose.AimiPkpdSettingsScreen
 import app.aaps.plugins.aps.openAPSAIMI.physio.AIMIPhysioContextStoreMTR
@@ -203,6 +206,10 @@ import app.aaps.plugins.aps.openAPSAIMI.tpo.TpoSessionStatus
 import app.aaps.plugins.aps.openAPSAIMI.ml.AimiSmbTrainer
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import app.aaps.plugins.aps.openAPSAIMI.physio.DailyPhysioPublisher
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.delay
 
 // Key 250: the APS-algorithm range is 200 (Loop), 210/220/230 (AMA/SMB/AutoISF) and 240
 // (Autotune), all unchanged per ApsPluginRegistrations.kt's own note. 250 is the next free slot in
@@ -292,6 +299,8 @@ open class OpenAPSAIMIPlugin  @Inject constructor(
     // Writes the PDF of the report. Bound on every platform; where it cannot write one it says so and the screen
     // shows no export button.
     private val reportPdfExporter: ReportPdfExporter,
+    // Sends one physiology summary a day to Nightscout when its switch is on (off by default).
+    private val dailyPhysioPublisher: DailyPhysioPublisher,
 ) : PluginBase(
     PluginDescription()
         .mainType(PluginType.APS)
@@ -355,6 +364,13 @@ open class OpenAPSAIMIPlugin  @Inject constructor(
                 aimiActive = aimiActive,
                 lastTickMs = if (aimiActive) lastAPSResult?.date else null,
                 nowMs = dateUtil.now(),
+            )
+        }
+        AimiGlassDashboardSnapshotFeed.configurePregnancyProvider {
+            aimiPregnancyDashboard(
+                preferences = preferences,
+                aimiActive = activePlugin.activeAPS === this,
+                today = Instant.fromEpochMilliseconds(dateUtil.now()).toLocalDateTime(SystemTimeZone.current()).date,
             )
         }
         AimiGlassDashboardSnapshotFeed.configureKeyFactorsProvider {
@@ -461,6 +477,21 @@ open class OpenAPSAIMIPlugin  @Inject constructor(
         // runCatching inside onEach, not only catch: a failed notification must not end the
         // collection, or the next verdict would go unannounced too.
         auditorNotifyJob?.cancel()
+        dailyPhysioJob?.cancel()
+        dailyPhysioJob = aimiPluginIoScope.launch {
+            // Leave Nightscout a moment to connect after a start.
+            delay(DailyPhysioPublisher.FIRST_RUN_DELAY_MS)
+            while (isActive) {
+                try {
+                    dailyPhysioPublisher.runOnce()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    aapsLogger.error(LTag.APS, "Daily physio run failed", e)
+                }
+                delay(DailyPhysioPublisher.RUN_EVERY_MS)
+            }
+        }
         auditorNotifyJob = auditorStatusStateHolder.uiState
             .onEach { state ->
                 runCatching { auditorNotificationManager.showInsightAvailable(state) }
@@ -591,6 +622,8 @@ open class OpenAPSAIMIPlugin  @Inject constructor(
         endoFlareStartJob = null
         auditorNotifyJob?.cancel()
         auditorNotifyJob = null
+        dailyPhysioJob?.cancel()
+        dailyPhysioJob = null
 
         // ?? Stop AIMI Steps Manager
         try {
@@ -657,6 +690,7 @@ open class OpenAPSAIMIPlugin  @Inject constructor(
      * long as AIMI runs.
      */
     private var auditorNotifyJob: Job? = null
+    private var dailyPhysioJob: Job? = null
 
     /**
      * Instant the current unbroken stress signature started, or null when there is none.

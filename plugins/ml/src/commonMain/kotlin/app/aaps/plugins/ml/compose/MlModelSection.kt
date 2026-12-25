@@ -2,18 +2,21 @@
 package app.aaps.plugins.ml.compose
 
 import androidx.compose.runtime.Immutable
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.plugins.aimilearning.registry.ModelEntry
 import app.aaps.plugins.aimilearning.registry.ModelState
+import app.aaps.plugins.ml.aimi.AimiTrialStatus
+import app.aaps.plugins.ml.aimi.AimiTrialTexts
+import app.aaps.plugins.ml.aimi.MlAimiPath
 import app.aaps.plugins.ml.residual.MlResidualPath
 import app.aaps.plugins.ml.serving.MlServingStatus
 import app.aaps.plugins.ml.serving.ModelSnapshot
 import app.aaps.plugins.ml.serving.RegistryStatus
-import app.aaps.plugins.ml.value.MlValuePath
 
 /** The host of a model card. Each host has its own models, switch and texts. */
 enum class MlModelHost {
 
-    /** AIMI, VALUE models: the value of the model can replace the usual AIMI value. */
+    /** AIMI, RESIDUAL models (spec 7 D7-18): the model can add or remove a little insulin to the TFLite value. */
     AIMI,
 
     /** OpenAPS SMB, RESIDUAL models: the model can add or remove a little insulin to the SMB. */
@@ -37,7 +40,34 @@ data class MlModelSection(
     val folderPath: String?,
     val folderIsFallback: Boolean,
     val host: MlModelHost,
+    /** Spec 7 D7-19: the direct trial of the AIMI host; null for OpenAPS SMB or when not read. */
+    val trial: MlTrialView? = null,
 )
+
+/**
+ * Spec 7 D7-19: the direct trial as the screen shows it. [allowed] is the expert switch (with the AIMI
+ * switch); [modelId] the model of the running trial, or null. [lastStopReason] is the reason of the last
+ * automatic stop in words, or null. [daily] are the per-day errors of the last silent evaluation of
+ * [dailyShortId]; [vetoEvents] how often that model asked for more insulin than the usual value before
+ * a low.
+ */
+@Immutable
+data class MlTrialView(
+    val allowed: Boolean,
+    val modelId: String?,
+    val shortId: String?,
+    val startMs: Long?,
+    val stops: Long,
+    val lastStopMs: Long?,
+    val lastStopReason: TextRef?,
+    val dailyShortId: String?,
+    val daily: List<MlTrialDay>,
+    val vetoEvents: Int?,
+)
+
+/** One day of the trial screen: [day] in epoch days of the phone's time zone, errors in U. */
+@Immutable
+data class MlTrialDay(val day: Long, val ticks: Int, val modelMaeU: Double, val referenceMaeU: Double)
 
 /** The switch of the host (`aimi_ml_aimi_inference` or `aimi_ml_smb_adjustment`) as the model sees it. */
 enum class MlSwitchState {
@@ -116,7 +146,7 @@ data class MlOutcomeRow(val kind: MlOutcomeKind, val count: Long, val codes: Lis
 data class MlOutcomeCode(val code: String, val count: Long)
 
 /**
- * The kinds of [MlValuePath] and [MlResidualPath] outcomes. The order is the order of the rows on the
+ * The kinds of [MlAimiPath] and [MlResidualPath] outcomes. The order is the order of the rows on the
  * screen.
  */
 enum class MlOutcomeKind(val groupsCodes: Boolean = false) {
@@ -128,39 +158,37 @@ enum class MlOutcomeKind(val groupsCodes: Boolean = false) {
     ACTIVE_NOT_BOUND,
     ACTIVE_STALE,
     MISSING_INPUT(groupsCodes = true),
-    PLAN_NOT_VALID,
     KERNEL_FAILED(groupsCodes = true),
     NON_FINITE,
     MAX_SMB_UNKNOWN,
     NOT_VALUE_HOST,
 
-    /** OpenAPS SMB gave no SMB on this run: the model never creates one ([MlResidualPath]). */
+    /** The host gave no SMB on this run (TFLite 0 for AIMI): the model never creates one. */
     NO_HOST_SMB,
 
-    /** The context of the run had no data, or was not known: the cap was 0 ([MlResidualPath]). */
+    /** The context of the run had no data, or was not known: the cap was 0. */
     CONTEXT_OFF(groupsCodes = true),
 
     /** An `error:` outcome or a code this screen does not know. */
     OTHER(groupsCodes = true),
 }
 
-/** The kind of the raw outcome [code] of [MlValuePath] or [MlResidualPath]. */
+/** The kind of the raw outcome [code] of [MlAimiPath] or [MlResidualPath]. */
 internal fun outcomeKind(code: String): MlOutcomeKind = when {
-    code == MlValuePath.OUTCOME_ACTIVE                                                -> MlOutcomeKind.ANSWERED_ACTIVE
-    code == MlValuePath.OUTCOME_SHADOW                                                -> MlOutcomeKind.ANSWERED_SHADOW
-    code == MlValuePath.OUTCOME_SWITCH_OFF                                            -> MlOutcomeKind.SWITCH_OFF
-    code == MlValuePath.OUTCOME_NOT_VALUE_HOST                                        -> MlOutcomeKind.NOT_VALUE_HOST
-    code == MlValuePath.OUTCOME_PLAN_NOT_VALID                                        -> MlOutcomeKind.PLAN_NOT_VALID
-    code == MlValuePath.OUTCOME_NON_FINITE                                            -> MlOutcomeKind.NON_FINITE
-    code == MlValuePath.OUTCOME_MAX_SMB_UNKNOWN                                       -> MlOutcomeKind.MAX_SMB_UNKNOWN
+    code == MlAimiPath.OUTCOME_ACTIVE                                                -> MlOutcomeKind.ANSWERED_ACTIVE
+    code == MlAimiPath.OUTCOME_SHADOW                                                -> MlOutcomeKind.ANSWERED_SHADOW
+    code == MlAimiPath.OUTCOME_SWITCH_OFF                                            -> MlOutcomeKind.SWITCH_OFF
+    code == MlAimiPath.OUTCOME_NOT_VALUE_HOST                                        -> MlOutcomeKind.NOT_VALUE_HOST
+    code == MlAimiPath.OUTCOME_NON_FINITE                                            -> MlOutcomeKind.NON_FINITE
+    code == MlAimiPath.OUTCOME_MAX_SMB_UNKNOWN                                       -> MlOutcomeKind.MAX_SMB_UNKNOWN
     code == MlResidualPath.OUTCOME_BASELINE_ZERO                                      -> MlOutcomeKind.NO_HOST_SMB
     code == MlResidualPath.OUTCOME_CONTEXT_UNKNOWN                                    -> MlOutcomeKind.CONTEXT_OFF
     code.startsWith(MlResidualPath.OUTCOME_CONTEXT_OFF)                               -> MlOutcomeKind.CONTEXT_OFF
-    code == MlValuePath.OUTCOME_ACTIVE_BLOCKED + ModelSnapshot.BLOCK_NOT_BOUND -> MlOutcomeKind.ACTIVE_NOT_BOUND
-    code == MlValuePath.OUTCOME_ACTIVE_BLOCKED + ModelSnapshot.BLOCK_STALE     -> MlOutcomeKind.ACTIVE_STALE
-    code.startsWith(MlValuePath.OUTCOME_NO_MODEL)                                     -> MlOutcomeKind.NO_MODEL
-    code.startsWith(MlValuePath.OUTCOME_FALLBACK)                                     -> MlOutcomeKind.MISSING_INPUT
-    code.startsWith(MlValuePath.OUTCOME_KERNEL)                                       -> MlOutcomeKind.KERNEL_FAILED
+    code == MlAimiPath.OUTCOME_ACTIVE_BLOCKED + ModelSnapshot.BLOCK_NOT_BOUND -> MlOutcomeKind.ACTIVE_NOT_BOUND
+    code == MlAimiPath.OUTCOME_ACTIVE_BLOCKED + ModelSnapshot.BLOCK_STALE     -> MlOutcomeKind.ACTIVE_STALE
+    code.startsWith(MlAimiPath.OUTCOME_NO_MODEL)                                     -> MlOutcomeKind.NO_MODEL
+    code.startsWith(MlAimiPath.OUTCOME_FALLBACK)                                     -> MlOutcomeKind.MISSING_INPUT
+    code.startsWith(MlAimiPath.OUTCOME_KERNEL)                                       -> MlOutcomeKind.KERNEL_FAILED
     else                                                                              -> MlOutcomeKind.OTHER
 }
 
@@ -233,5 +261,25 @@ internal fun MlServingStatus.toModelSection(): MlModelSection {
         folderPath = folder.shownPath,
         folderIsFallback = folder.shownPath != null && folder.isFallback,
         host = host,
+    )
+}
+
+/**
+ * Spec 7 D7-19: the direct trial for the screen. Pure. [registry] gives the veto count of the model the
+ * per-day errors are about.
+ */
+internal fun AimiTrialStatus.toTrialView(registry: RegistryStatus): MlTrialView {
+    val vetoEvents = (registry as? RegistryStatus.Known)?.registry?.models?.firstOrNull { it.modelId == dailyModelId }?.liveVetoEvents
+    return MlTrialView(
+        allowed = allowed,
+        modelId = modelId,
+        shortId = modelId?.let { shortModelId(it) },
+        startMs = startMs,
+        stops = stops,
+        lastStopMs = lastStopMs,
+        lastStopReason = if (lastStopCode != null && lastStopDetail != null) AimiTrialTexts.reason(lastStopCode, lastStopDetail) else null,
+        dailyShortId = dailyModelId?.let { shortModelId(it) },
+        daily = daily.map { MlTrialDay(it.day, it.ticks, it.modelMaeU, it.referenceMaeU) },
+        vetoEvents = vetoEvents,
     )
 }

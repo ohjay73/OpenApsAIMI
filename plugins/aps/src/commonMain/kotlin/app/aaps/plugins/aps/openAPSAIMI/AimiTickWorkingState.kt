@@ -176,6 +176,16 @@ internal class AimiTickWorkingState {
 
     /** Last declared meal note, up to 5 h back. The *runtime clocks above stop at 60 min. PK/PD curve gate only. */
     var lastDeclaredMeal: Therapy.DeclaredMeal? = null
+
+    /**
+     * Time of the newest manual (NORMAL) bolus, read once per tick; 0 = none; null = not read yet.
+     * The loop's own SMBs (and the FCL prebolus, sent as an SMB) are not in it: they must not count as a meal.
+     */
+    var lastManualBolusMs: Long? = null
+
+    /** True when the pregnancy mode is applied on this tick (set at tick start, see `gestationTargetCeilingMgdl`). */
+    val pregnancyApplied: Boolean
+        get() = gestationTargetCeilingMgdl != null
     var peakintermediaire = 0.0
     var latestAdjustedDia: Double = 0.0 // Captured for logging
     var insulinPeakTime = 0.0
@@ -187,6 +197,15 @@ internal class AimiTickWorkingState {
 
     /** A manual Boost runs this tick. Read once, at tick start (`applyTpoTickSmbCeiling`). */
     var manualBoostActive: Boolean = false
+
+    /**
+     * Pregnancy factor of this tick for the SMB and IOB limits; 1.0 when the mode is not applied.
+     * Written by `applyGestationalAutopilot` at tick start, read by the tick clock.
+     */
+    var gestationCapFactor: Double = 1.0
+
+    /** Highest loop target while the pregnancy mode is applied, mg/dL; null when it is not. */
+    var gestationTargetCeilingMgdl: Double? = null
 
     /** The sport guard halved the SMB for a Boost this tick (set by safety precautions, read by the finalize). */
     var sportHalvedForBoostThisTick: Boolean = false

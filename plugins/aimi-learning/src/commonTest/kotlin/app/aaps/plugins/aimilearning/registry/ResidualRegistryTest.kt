@@ -13,6 +13,7 @@ import app.aaps.plugins.aimilearning.training.TrainingRules
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -101,9 +102,10 @@ class ResidualRegistryTest {
     }
 
     @Test
-    fun a_value_challenger_with_a_reference_or_a_reference_that_is_not_finite_is_refused() {
-        val value = RegistryFixtures.valueChallenger("v1").copy(trainingReference = reference)
-        assertEquals(RefusalReason.BAD_INPUT, refused(RegistryMachine.addChallenger(RegistryFixtures.aimi(), value, T0)).reason)
+    fun an_aimi_challenger_takes_a_reference_and_a_reference_that_is_not_finite_is_refused() {
+        // Spec 7 D7-18: an AIMI model is a RESIDUAL model and stores its training reference too.
+        val aimi = RegistryFixtures.aimiChallenger("v1").copy(trainingReference = reference)
+        assertEquals(reference, applied(RegistryMachine.addChallenger(RegistryFixtures.aimi(), aimi, T0)).registry.byId("v1")!!.trainingReference)
         val broken = RegistryFixtures.residualChallenger("s1").copy(trainingReference = ResidualTrainingReference(Double.NaN, 0.0))
         assertEquals(RefusalReason.BAD_INPUT, refused(RegistryMachine.addChallenger(RegistryFixtures.smb(), broken, T0)).reason)
     }
@@ -116,7 +118,6 @@ class ResidualRegistryTest {
         val entry = assertNotNull(stored.byId("s1"))
         assertEquals(ModelState.SHADOW, entry.state)
         assertEquals(evidence, entry.residualEvidence)
-        assertNull(entry.shadowEvidence)
     }
 
     // ---- promotion and activation -----------------------------------------------------------
@@ -227,9 +228,37 @@ class ResidualRegistryTest {
     }
 
     @Test
-    fun residual_evidence_is_refused_on_a_value_host_or_with_a_wrong_start_or_an_older_end() {
-        val aimi = RegistryFixtures.add(RegistryFixtures.aimi(), "v1", T0)
-        assertEquals(RefusalReason.WRONG_KIND, refused(RegistryMachine.recordResidualShadowEvidence(aimi, "v1", residualEvidence(T0), T0 + 15 * DAY)).reason)
+    fun in_the_direct_trial_a_veto_event_is_counted_and_the_model_is_kept() {
+        val r = smbWithChallenger()
+        val outcome = applied(RegistryMachine.recordResidualShadowEvidence(r, "s1", residualEvidence(T0, vetoEvents = 2), T0 + 15 * DAY, keepUnderVeto = true))
+        val entry = assertNotNull(outcome.registry.byId("s1"))
+        assertNotEquals(ModelState.REJECTED, entry.state)
+        assertEquals(2, entry.liveVetoEvents)
+        assertTrue(outcome.filesToDelete.isEmpty())
+    }
+
+    @Test
+    fun a_shadow_model_kept_under_veto_leaves_a_valid_registry_but_is_never_promoted() {
+        // On 2026-12-15 a SHADOW model kept under veto made the whole registry unreadable.
+        val r = smbWithChallenger()
+        val kept = applied(RegistryMachine.recordResidualShadowEvidence(r, "s1", residualEvidence(T0, vetoEvents = 1), T0 + 15 * DAY, keepUnderVeto = true)).registry
+        assertTrue(kept.problems().isEmpty(), kept.problems().joinToString())
+        assertEquals(ModelState.SHADOW, assertNotNull(kept.byId("s1")).state)
+        // Still usable: new evidence is accepted, but the normal promotion is refused.
+        applied(RegistryMachine.recordResidualShadowEvidence(kept, "s1", residualEvidence(T0, days = 16, vetoEvents = 1), T0 + 16 * DAY, keepUnderVeto = true))
+        assertEquals(RefusalReason.WRONG_STATE, refused(RegistryMachine.promoteToReady(kept, "s1", T0 + 16 * DAY)).reason)
+    }
+
+    @Test
+    fun a_ready_model_with_a_veto_count_is_still_an_invalid_registry() {
+        val ready = readyRegistry()
+        val id = ready.models.first { it.state == ModelState.READY }.modelId
+        val bad = ready.copy(models = ready.models.map { if (it.modelId == id) it.copy(liveVetoEvents = 1) else it })
+        assertTrue(bad.problems().any { "live hypo veto" in it })
+    }
+
+    @Test
+    fun residual_evidence_is_refused_with_a_wrong_start_or_an_older_end() {
         val r = smbWithChallenger()
         assertEquals(RefusalReason.BAD_EVIDENCE, refused(RegistryMachine.recordResidualShadowEvidence(r, "s1", residualEvidence(T0 + 1), T0 + 15 * DAY)).reason)
         val stored = applied(RegistryMachine.recordResidualShadowEvidence(r, "s1", residualEvidence(T0, days = 10), T0 + 15 * DAY)).registry

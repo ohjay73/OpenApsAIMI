@@ -8,6 +8,7 @@ import app.aaps.core.data.model.RM
 import app.aaps.core.data.model.Scene
 import app.aaps.core.data.model.SceneAction
 import app.aaps.core.data.model.SceneEndAction
+import app.aaps.core.data.model.SceneLifecycle
 import app.aaps.core.interfaces.clientcontrol.ActionProgress
 import app.aaps.core.interfaces.clientcontrol.isNotDeliveryError
 import app.aaps.core.interfaces.configuration.Config
@@ -27,7 +28,9 @@ import app.aaps.core.interfaces.sync.NsClient
 import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.objects.extensions.profileNames
 import app.aaps.core.objects.extensions.toScenes
+import app.aaps.core.keys.BooleanKey
 import app.aaps.core.keys.interfaces.ClientRole
+import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.ui.CoreUiStrings
 import app.aaps.core.ui.clientcontrol.failText
 import dev.zacsweers.metro.AppScope
@@ -64,7 +67,8 @@ class SceneListViewModel(
     private val config: Config,
     private val sceneActions: SceneActions,
     private val sceneChainTargetResolver: SceneChainResolver,
-    private val nsClient: NsClient
+    private val nsClient: NsClient,
+    private val preferences: Preferences
 ) : ViewModel() {
 
     /** All defined scenes. */
@@ -109,7 +113,7 @@ class SceneListViewModel(
             else null
             val activeReason = rh.gs(CoreUiStrings.scene_lock_reason_scene_active)
             sceneList.associate { scene ->
-                scene.id to (masterReason ?: if (scene.id == active?.scene?.id) activeReason else null)
+                scene.id to (masterReason ?: if (isSceneRunning(active, scene.id)) activeReason else null)
             }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
@@ -261,7 +265,7 @@ class SceneListViewModel(
     fun requestDeactivation() {
         val activeState = activeSceneManager.getActiveState() ?: return
         viewModelScope.launch {
-            val revertSummaries = activeState.revertSummaries(rh)
+            val revertSummaries = activeState.revertSummaries(rh, preferences.get(BooleanKey.ApsUseSmb))
             // Same chain detection MainViewModel.requestSceneDeactivation uses. On master we want
             // the runtime-aware check (don't offer chain when loop suspended / pump down /
             // profile cleared); on AAPSClient we use the catalog-only check (local runtime
@@ -351,3 +355,11 @@ class SceneListViewModel(
         return conflicts
     }
 }
+
+/**
+ * True when [sceneId] is the scene that is running now. A scene that ran out stays in the state as
+ * [SceneLifecycle.EXPIRED] until it is closed (the banner shows Close); it is not running any more, so
+ * the scene list does not show it as running and does not lock its editing.
+ */
+internal fun isSceneRunning(state: ActiveSceneState?, sceneId: String): Boolean =
+    state != null && state.scene.id == sceneId && state.lifecycle != SceneLifecycle.EXPIRED

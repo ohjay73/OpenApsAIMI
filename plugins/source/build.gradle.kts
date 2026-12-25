@@ -50,6 +50,10 @@ kotlin {
             dependsOn(commonMain.get())
             dependencies {
                 implementation(project(":plugins:dexcom_oneplus"))
+                // Libre 3 is shared by the Android plugin and the iPhone host. `:plugins:libre3`
+                // has no jvm target, and the desktop client has no Bluetooth CGM, so this
+                // dependency stays out of commonMain.
+                implementation(project(":plugins:libre3"))
             }
         }
         androidMain.get().dependsOn(androidAppleMain)
@@ -83,14 +87,22 @@ kotlin {
                 api(libs.jetbrains.compose.material3)
                 api(libs.jetbrains.lifecycle.viewmodel.compose)
                 api(libs.jetbrains.lifecycle.runtime.compose)
+
+                // The G6 protocol module has a jvm target, so this shared code can depend on it.
+                // The plugin class itself stays on the two phones. Desktop gets the library and
+                // not the plugin.
+                implementation(project(":plugins:dexcom_g6"))
+            }
+        }
+
+        commonTest {
+            dependencies {
+                implementation(kotlin("test"))
             }
         }
 
         androidMain {
             dependencies {
-                // Fork-only CGM source plugin whose wrapper is still Android only. Libre 3 stays
-                // here until it gets a shared caller, the way Dexcom ONE+ just did.
-                implementation(project(":plugins:libre3"))
                 // Native Eversense driver, a plain Android library (Android BLE and JVM
                 // BouncyCastle). Android only, so the Eversense source is absent on iOS.
                 implementation(project(":plugins:eversense"))

@@ -63,6 +63,9 @@ enum class MlTrainNowResult(val isError: Boolean) {
     NO_ENGINE(isError = true),
     HELD(isError = true),
     ALREADY_RUNNING(isError = true),
+
+    /** Spec 7 D7-19: a direct trial runs, so no new model is trained (it would replace the trial model). */
+    TRIAL_RUNNING(isError = true),
 }
 
 /** The screen case of a check of the "Train now" button. */
@@ -73,6 +76,7 @@ internal fun MlTrainingCheck.toTrainNowResult(): MlTrainNowResult = when (this) 
         MlTrainingSkip.KERNEL_MISSING           -> MlTrainNowResult.NO_ENGINE
         MlTrainingSkip.CHALLENGER_IN_EVALUATION -> MlTrainNowResult.HELD
         MlTrainingSkip.ALREADY_RUNNING          -> MlTrainNowResult.ALREADY_RUNNING
+        MlTrainingSkip.TRIAL_RUNNING            -> MlTrainNowResult.TRIAL_RUNNING
         // A manual run never waits for the 24 hours; kept for an exhaustive mapping.
         MlTrainingSkip.NOT_DUE                  -> MlTrainNowResult.ALREADY_RUNNING
     }
@@ -91,7 +95,7 @@ data class MlHostCard(
     /** Always the six contexts, in the order C1 to C6. A context with no sample is [CoverageLevel.ABSENT]. */
     val coverage: List<MlCoverageRow>,
     /**
-     * True for a host whose model learns from the live loop only (AIMI, VALUE mode, spec 7 section 7).
+     * True for a host whose model learns from the live loop only (AIMI, spec 7 section 7).
      * Its rows never enter the residual corpus, so [progress] and [coverage], which count residual
      * rows, would stay at zero for ever: the card shows the plain counts instead.
      */

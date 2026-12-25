@@ -14,7 +14,7 @@ import app.aaps.plugins.aimilearning.history.HistoryWindow
 import app.aaps.plugins.aimilearning.history.ProfileEntry
 import app.aaps.plugins.aimilearning.history.PumpDailyTotal
 import app.aaps.plugins.aimilearning.history.TreatmentHistory
-import app.aaps.plugins.aimilearning.label.ValueLabel
+import app.aaps.plugins.aimilearning.label.ResidualLabel
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -472,6 +472,35 @@ class MlCaptureTest {
     }
 
     @Test
+    fun the_aimi_reference_is_the_label_of_the_aimi_row() = runTest {
+        val store = FakeSampleTable()
+        val capture = capture(store)
+
+        capture.record(request(t0, 100.0, host = "AIMI"))
+        capture.recordReference("AIMI", t0 - 1, 9.9) // another tick: ignored
+        capture.recordReference("AIMI", t0, 0.7)
+        settle()
+        assertEquals(0.7, store.pending.single().labelSmbU)
+        assertEquals(MlSample.LabelKind.PRE_CAP, store.pending.single().labelKind)
+
+        // Without a reported reference the label stays the baseline.
+        clock = t0 + 5 * minute
+        capture.record(request(clock, 101.0, host = "AIMI"))
+        settle()
+        assertEquals(0.4, store.pending.single { it.timestamp == clock }.labelSmbU)
+    }
+
+    @Test
+    fun the_reference_of_another_host_is_not_used_as_label() = runTest {
+        val store = FakeSampleTable()
+        val capture = capture(store)
+        capture.record(request(t0, 100.0))
+        capture.recordReference("OPENAPS_SMB", t0, 0.7)
+        settle()
+        assertEquals(0.4, store.pending.single().labelSmbU)
+    }
+
+    @Test
     fun nothing_is_recorded_when_the_plugin_is_off() = runTest {
         val store = FakeSampleTable()
         val capture = capture(store, enabled = { false })
@@ -614,10 +643,10 @@ class MlCaptureTest {
         assertEquals(1.0, s.maxSmbU)
         assertEquals(0.3, s.deliveredSmbU)
         assertEquals(140.0, s.outcomeBg30Mgdl)
-        // D7-3: 0.3 + (140 - 130) / 45, inside [0, 1.0].
-        val label = ValueLabel.compute(s.deliveredSmbU, s.outcomeBg30Mgdl, s.predBg30Mgdl, s.sensUsedMgdlPerU, s.maxSmbU)
+        // The AIMI label of spec 7 D7-18: (140 - 130) / 45, signed, from the stored raw fields only.
+        val label = ResidualLabel.compute(s.outcomeBg30Mgdl, s.predBg30Mgdl, s.sensUsedMgdlPerU)
         assertNotNull(label)
-        assertEquals(0.3 + 10.0 / 45.0, label, 1e-9)
+        assertEquals(10.0 / 45.0, label, 1e-9)
     }
 
     @Test

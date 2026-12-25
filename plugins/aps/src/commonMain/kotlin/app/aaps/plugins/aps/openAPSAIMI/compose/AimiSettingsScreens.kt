@@ -145,7 +145,6 @@ internal enum class AimiSettingsSectionId {
     PhysioStressFloor,
     PhysioSensorConfidence,
     AutodriveChannel,
-    AutodriveBeliefShadow,
     AutodriveBeliefAuthority,
     AutodriveBeliefWavelet,
     AutodriveMealRise,
@@ -442,7 +441,7 @@ internal object AimiSettingsScreens {
         fields(
             AimiSettingsSectionId.EssentialsPatient, AimiSettingsContentId.PreferencesEssentials, AimiSettingsLevel.SIMPLE,
             DoubleKey.OApsAIMIweight, DoubleKey.OApsAIMITDD7, DoubleKey.OApsAIMICHO, IntKey.OApsAIMINightGrowthAgeYears,
-            BooleanKey.OApsAIMIhoneymoon, BooleanKey.OApsAIMIpregnancy, AimiStringKey.PregnancyDueDateString,
+            BooleanKey.OApsAIMIhoneymoon, BooleanKey.OApsAIMIpregnancy, AimiStringKey.PregnancyDueDateString, DoubleKey.OApsAIMIPregnancyPreTdd,
         ),
         fields(
             AimiSettingsSectionId.EssentialsDoseLimits, AimiSettingsContentId.PreferencesEssentials, AimiSettingsLevel.SIMPLE,
@@ -473,7 +472,7 @@ internal object AimiSettingsScreens {
             AimiSettingsSectionId.PatientBody, AimiSettingsContentId.PreferencesPatientContext, AimiSettingsLevel.SIMPLE,
             DoubleKey.OApsAIMIweight, DoubleKey.OApsAIMICHO, DoubleKey.OApsAIMITDD7, BooleanKey.OApsAIMIpregnancy,
         ),
-        fields(AimiSettingsSectionId.PatientPregnancyDueDate, AimiSettingsContentId.PreferencesPatientContext, AimiSettingsLevel.SIMPLE, AimiStringKey.PregnancyDueDateString),
+        fields(AimiSettingsSectionId.PatientPregnancyDueDate, AimiSettingsContentId.PreferencesPatientContext, AimiSettingsLevel.SIMPLE, AimiStringKey.PregnancyDueDateString, DoubleKey.OApsAIMIPregnancyPreTdd),
         fields(AimiSettingsSectionId.PatientHoneymoon, AimiSettingsContentId.PreferencesPatientContext, AimiSettingsLevel.SIMPLE, BooleanKey.OApsAIMIhoneymoon),
         // The SMB limits, on a page that search can open (the Essentials page shows them too).
         fields(
@@ -607,7 +606,6 @@ internal object AimiSettingsScreens {
             BooleanKey.OApsAIMIautoDriveActive, BooleanKey.OApsAIMIautoDriveAuthoritative,
             BooleanKey.OApsAIMIHyperTrajectoryRelease, BooleanKey.OApsAIMIHyperTrajectoryReleaseAggressive,
         ),
-        fields(AimiSettingsSectionId.AutodriveBeliefShadow, AimiSettingsContentId.CardAutodrive, AimiSettingsLevel.EXPERT, BooleanKey.OApsAIMIRecursiveBeliefShadow),
         fields(AimiSettingsSectionId.AutodriveBeliefAuthority, AimiSettingsContentId.CardAutodrive, AimiSettingsLevel.ADVANCED, BooleanKey.OApsAIMIRecursiveBeliefAuthority),
         fields(AimiSettingsSectionId.AutodriveBeliefWavelet, AimiSettingsContentId.CardAutodrive, AimiSettingsLevel.EXPERT, BooleanKey.OApsAIMIRecursiveBeliefWavelet),
         fields(AimiSettingsSectionId.AutodriveMealRise, AimiSettingsContentId.CardAutodrive, AimiSettingsLevel.ADVANCED, BooleanKey.OApsAIMITreeMealRiseFrontLoad),
@@ -662,6 +660,7 @@ internal object AimiSettingsScreens {
         fields(
             AimiSettingsSectionId.TrajectoryPredictionGuards, AimiSettingsContentId.PreferencesTrajectory, AimiSettingsLevel.EXPERT,
             BooleanKey.OApsAIMIPkpdEndogenousReversion, BooleanKey.OApsAIMIPkpdHyperReversion, BooleanKey.OApsAIMIPkpdStackAwareGuardB,
+            BooleanKey.OApsAIMIPkpdFclMealMomentum,
         ),
         fields(
             AimiSettingsSectionId.TubeAdvancedTunables, AimiSettingsContentId.PreferencesTrajectory, AimiSettingsLevel.EXPERT,

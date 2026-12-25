@@ -129,7 +129,6 @@
     <string name="pref_summary_alert_cgm_second_sensor_ready">Notify when the pre-soak sensor is ready and you can switch to it. Only for BG sources that support a pre-soak sensor.</string>
 
     <!-- BG Source preferences -->
-    <string name="pref_title_bg_source_upload_to_ns">Upload BG data to NS</string>
     <string name="pref_title_bg_source_create_sensor_change">Log sensor change</string>
     <string name="pref_summary_bg_source_create_sensor_change">Create sensor change therapy event when sensor is inserted.</string>
 
@@ -191,10 +190,8 @@
     <string name="pref_title_sms_report_pump_unreachable">Report pump unreachable via SMS</string>
     <string name="pref_summary_sms_report_pump_unreachable">Send SMS notification when pump becomes unreachable.</string>
 
-    <!-- Virtual pump preferences -->
-    <string name="pref_title_virtual_pump_status_upload">Upload pump status to NS</string>
-
     <!-- NS Client preferences -->
+    <string name="pref_title_bg_source_upload_to_ns">Upload BG data to NS</string>
     <string name="pref_title_ns_upload_data">Upload data to NS</string>
     <string name="pref_summary_ns_upload_data">Upload treatments, temp basals, and other data to Nightscout.</string>
     <string name="pref_title_ns_receive_cgm">Receive CGM data from NS</string>
@@ -211,6 +208,8 @@
     <string name="pref_summary_ns_receive_carbs">Accept carb entries from Nightscout.</string>
     <string name="pref_title_ns_receive_therapy_event">Receive therapy events from NS</string>
     <string name="pref_summary_ns_receive_therapy_event">Accept therapy events from Nightscout.</string>
+    <string name="pref_title_ns_upload_daily_physio">Send a daily physiology summary</string>
+    <string name="pref_summary_ns_upload_daily_physio">Once a day, after 10:00, send the summary of the day before to Nightscout: heart rate of the night, steps, sleep and HRV. These are health data. Off by default.</string>
     <string name="pref_title_ns_receive_running_mode">Receive running mode from NS</string>
     <string name="pref_summary_ns_receive_running_mode">Accept running mode changes from Nightscout.</string>
     <string name="pref_title_ns_receive_tbr_eb">Receive TBR/EB from NS</string>
@@ -228,10 +227,8 @@
     <string name="pref_title_ns_create_announcements_from_errors">Create announcements from errors</string>
     <string name="pref_title_ns_create_announcements_from_carbs_req">Create announcements from carbs required</string>
     <string name="pref_title_ns_slow_sync">Use slow sync</string>
-    <string name="pref_title_ns_use_ws">Use websockets</string>
-    <string name="pref_summary_ns_use_ws">Use websockets for real-time communication with Nightscout.</string>
     <string name="pref_title_ns_allow_client_control">Allow client control</string>
-    <string name="pref_summary_ns_allow_client_control">Let paired client devices send signed commands (e.g. start/stop scenes) over Nightscout. This also turns on hardened mode: changes made directly in Nightscout are not taken any more.</string>
+    <string name="pref_summary_ns_allow_client_control">Let paired clients send signed commands over Nightscout. Turn it off to stop them without removing them. While it is on, this phone keeps a WebSocket connection to Nightscout open, which uses more battery.</string>
 
     <!-- OpenHumans preferences -->
     <string name="pref_title_openhumans_wifi_only">WiFi only</string>
@@ -541,10 +538,8 @@
     <string name="pref_summary_aimi_hyper_trajectory_release">When Autodrive V3 is on, lift V3 micro-bolus using scenario projection and trajectory on credible hyper rise. Trigger is not a fixed 200 mg/dL threshold.</string>
     <string name="pref_title_aimi_hyper_trajectory_release_aggressive">HTR aggressive floors</string>
     <string name="pref_summary_aimi_hyper_trajectory_release_aggressive">Raises HTR SMB floors ~15%% when scenario confirms hyper rise. Use only if default release feels too weak.</string>
-    <string name="pref_title_aimi_recursive_belief_shadow">Recursive belief tree (shadow export)</string>
-    <string name="pref_summary_aimi_recursive_belief_shadow">Build multi-scale belief tree each loop and export recursive_belief (and physiological_patterns when the physio assistant is on) to AIMI_Decisions.jsonl. Required before RBT authority.</string>
     <string name="pref_title_aimi_recursive_belief_authority">Recursive belief tree authority</string>
-    <string name="pref_summary_aimi_recursive_belief_authority">When on, RBT resolves SMB demand and Traj-Bridge suppression from cross-scale tensions (replaces parallel HTR when release authority is active). Enable only after shadow JSONL review.</string>
+    <string name="pref_summary_aimi_recursive_belief_authority">When on, RBT resolves SMB demand and Traj-Bridge suppression from cross-scale tensions (replaces parallel HTR when release authority is active).</string>
     <string name="pref_title_aimi_recursive_belief_wavelet">RBT wavelet belief (experimental)</string>
     <string name="pref_summary_aimi_recursive_belief_wavelet">Haar 3-band BG decomposition for micro/meso/macro leaves. Off by default.</string>
     <string name="pref_title_aimi_dyn_isf_trajectory_tuning">DynISF: trajectory tuning (CGM geometry)</string>
@@ -672,6 +667,7 @@
     <string name="pref_title_oaps_aimi_m_ltraining">AIMI ML training</string>
     <string name="pref_title_oaps_aimi_enable_steps_from_watch">AIMI enable steps from watch</string>
     <string name="pref_title_oaps_aimi_pregnancy">AIMI pregnancy</string>
+    <string name="pref_title_oaps_aimi_pregnancy_pre_tdd">Total daily insulin before pregnancy (U/day)</string>
     <string name="pref_title_oaps_aimi_night">AIMI night</string>
     <string name="pref_title_oaps_aimi_honeymoon">AIMI honeymoon</string>
     <string name="pref_title_oaps_aimi_t3c_adaptive_basal_enabled">AIMI T3C adaptive basal enabled</string>
@@ -709,6 +705,8 @@
     <string name="pref_title_oaps_aimi_pkpd_hyper_reversion">Prediction: hyper reversion</string>
     <string name="pref_summary_oaps_aimi_pkpd_hyper_reversion">ON by default. When glucose is clearly high (160 mg/dL or more), lets the pkpd prediction come off its 39 mg/dL floor even while insulin is still active, so a high glucose is not read as a coming low. Without it, a large insulin stack can predict a false low near 200 mg/dL and give less insulin. The guards for low and falling glucose stay on. Turn OFF only to go back to the old behaviour.</string>
     <string name="pref_title_oaps_aimi_pkpd_stack_aware_guard_b">Stack-aware hyper floor release</string>
+    <string name="pref_title_oaps_aimi_pkpd_fcl_meal_momentum">Prediction: FCL meal lasts longer (trial)</string>
+    <string name="pref_summary_oaps_aimi_pkpd_fcl_meal_momentum">OFF by default. Trial option. In the 2 hours after an FCL meal, the prediction keeps the effect of the meal longer, so it does not fall to 39 mg/dL because of the FCL insulin. The prediction is then higher during the meal, so AIMI can give more insulin. Watch the lows after meals when it is ON.</string>
     <string name="pref_summary_oaps_aimi_pkpd_stack_aware_guard_b">OFF by default. During a descent from a high glucose, releases the prediction floor as soon as the insulin on board can physiologically bring glucose down and glucose is no longer rising, so the basal cuts and holds instead of bouncing on sensor noise. May leave highs a little longer — turn ON only if you see the basal whipsawing with a large insulin stack.</string>
     <string name="pref_title_oaps_aimi_context_llm_enabled">AIMI context LLM enabled</string>
     <string name="pref_title_oaps_aimi_t3c_brittle_mode">AIMI T3C brittle mode</string>

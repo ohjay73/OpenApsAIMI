@@ -12,18 +12,45 @@
 # Never `pull_request_target`: it runs with repository secrets available to code the pull request
 # controls, which is how signing keys leak out of public repositories.
 #
+# ## Building from a fork
+#
+# Anybody with a paid Apple Developer account can run this from their own fork. The step by step
+# guide for users is docs/ios-build-from-fork.md. Run "iOS 1. Validate secrets and add identifiers"
+# (ios-add-identifiers.yml) once before the first build.
+#
+# The secrets have the same names as in Trio, so a person who built Trio can copy them as they are:
+#
+#  - `TEAMID`              the ten character Apple team id
+#  - `FASTLANE_KEY_ID`     the id of the App Store Connect API key
+#  - `FASTLANE_ISSUER_ID`  the issuer id shown above the list of keys
+#  - `FASTLANE_KEY`        the whole content of the .p8 file, BEGIN and END lines included
+#
+# Trio's `GH_PAT` and `MATCH_PASSWORD` are not used here and can stay or go: this job signs with
+# the API key and `-allowProvisioningUpdates`, so there is no Match repository. The old names
+# (`APPLE_TEAM_ID`, `APP_STORE_CONNECT_*`) still work; the Trio name wins when both are set.
+#
+# The bundle ids `app.aaps.client` and `app.aaps.client2` belong to the nightscout team, so only
+# nightscout/AndroidAPS uses them. Every other repository builds `org.nightscout.<TEAMID>.aaps` and
+# `org.nightscout.<TEAMID>.aaps2`, like Trio does, unless the repository variable `AAPS_BUNDLE_ID`
+# sets another one.
+#
 # ## What has to exist before this can work
 #
-#  - the identifiers `app.aaps.client` and `app.aaps.client2`, registered to the team
-#  - an app record in App Store Connect for `app.aaps.client`
+#  - an app record in App Store Connect for each bundle id (Apple's API cannot create it)
 #  - an Internal Testing group with the testers in it
-#  - the four values below, in an environment called `testflight`
+#  - the four secrets above, on the repository or in an environment called `testflight`
 #
-# The API key needs the **App Manager** role. A Developer role key uploads but may not create
-# signing certificates, which is what `-allowProvisioningUpdates` asks it to do, and the failure
-# reads as a signing error rather than a permissions one.
+# The identifiers are registered by step 1 (ios-add-identifiers.yml), which also turns on what it can
+# of HealthKit, Time Sensitive Notifications and App Groups. The archive step below adds anything
+# still missing, and the App Group itself, through `-allowProvisioningUpdates`. If that ever fails
+# for the App Group, the guide says how to add it by hand.
+#
+# The API key needs the **Admin** role. The export signs with an Apple cloud-managed distribution
+# certificate, and an API key may use one only with the Admin role. With App Manager the archive
+# passes and the export fails with "Cloud signing permission error" and "No profiles for ... were
+# found" (seen on 2026-12-14): it reads as a signing error rather than a permissions one.
 
-name: iOS TestFlight
+name: "iOS 2. Build and upload to TestFlight"
 
 on:
   workflow_dispatch:
@@ -43,10 +70,22 @@ concurrency:
 
 jobs:
   testflight:
-    # Forks have no signing identity and must not run this, even if they somehow held the secrets.
-    if: github.repository == 'nightscout/AndroidAPS'
-    runs-on: macos-latest
-    timeout-minutes: 90
+    # Any repository may run this: a fork signs with its own team and its own bundle ids (see the top
+    # of this file). A fork without the secrets stops at the first step with a clear message. Only a
+    # button press or a tag starts this, never a pull request, so no outside code reaches the secrets.
+    # Xcode 27, so the app is built with the iOS 27 SDK (Apple refuses an older SDK from April 2027)
+    # and with the same Xcode that built the prebuilt Kotlin framework on the maintainer's Mac.
+    # GitHub names this image after Xcode, not after macOS: the label is `xcode-27`, there is no
+    # `macos-27`. It is Apple Silicon only, which is what this build needs anyway. `macos-latest`
+    # still points at macOS 26 / Xcode 26, which is where the ITMS-90725 warning came from.
+    # A fork whose runs wait too long for this image can set the repository variable IOS_RUNNER to
+    # another label, for example `macos-latest`.
+    runs-on: ${{ vars.IOS_RUNNER || 'xcode-27' }}
+    # The first run of a fork has no cache: about 45 min of iOS tests, then more than 95 min of
+    # release archive (all Kotlin/Native code and the Rust kernel for the device). 150 minutes cut
+    # the archive. The caches are only saved by a job that ends, so a run cut by the limit leaves
+    # nothing for the next one and would be cut again. GitHub allows up to 6 hours per job.
+    timeout-minutes: 300
 
     strategy:
       # Both apps, because a tester running the master and the follower needs both updated together -
@@ -59,16 +98,16 @@ jobs:
       # one, which is fine - a build number only has to increase *within one app*, and these are two
       # bundle ids. The `concurrency` group above is about two runs of the same app racing.
       fail-fast: false
+      #
+      # A repository that has no follower app in App Store Connect sets the repository variable
+      # AAPS_BUILD_FOLLOWER to `false`: then only AAPS is built. Without the variable both are built.
       matrix:
-        include:
-          - scheme: AAPS
-            bundle: app.aaps.client
-          - scheme: AAPS2
-            bundle: app.aaps.client2
+        scheme: ${{ fromJSON(vars.AAPS_BUILD_FOLLOWER == 'false' && '["AAPS"]' || '["AAPS","AAPS2"]') }}
 
-    # Holds the four secrets. Give it required reviewers and restrict it to the `ios` branch: in a
-    # public repository that approval is the thing standing between a workflow edit and the signing
-    # key.
+    # On nightscout/AndroidAPS this holds the four secrets. Give it required reviewers and restrict
+    # it to the `ios` branch: in a public repository that approval is the thing standing between a
+    # workflow edit and the signing key. On a fork GitHub creates it empty on the first run, and the
+    # job then reads the repository secrets.
     environment: testflight
 
     # The AIMI ML kernel (Rust) is in the dose path: a build without it would ship an app whose ML
@@ -94,22 +133,110 @@ jobs:
       # Only emptiness is checked, never a value, so nothing about a secret can reach the log.
       - name: Check the signing secrets are present
         env:
-          KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
-          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEY: ${{ secrets.FASTLANE_KEY || secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          KEY_ID: ${{ secrets.FASTLANE_KEY_ID || secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID || secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.TEAMID || secrets.APPLE_TEAM_ID }}
         run: |
           missing=""
-          [ -n "$KEY" ]           || missing="$missing APP_STORE_CONNECT_PRIVATE_KEY"
-          [ -n "$KEY_ID" ]        || missing="$missing APP_STORE_CONNECT_KEY_ID"
-          [ -n "$ISSUER_ID" ]     || missing="$missing APP_STORE_CONNECT_ISSUER_ID"
-          [ -n "$APPLE_TEAM_ID" ] || missing="$missing APPLE_TEAM_ID"
+          [ -n "$KEY" ]           || missing="$missing FASTLANE_KEY"
+          [ -n "$KEY_ID" ]        || missing="$missing FASTLANE_KEY_ID"
+          [ -n "$ISSUER_ID" ]     || missing="$missing FASTLANE_ISSUER_ID"
+          [ -n "$APPLE_TEAM_ID" ] || missing="$missing TEAMID"
           if [ -n "$missing" ]; then
-            echo "::error::Missing secrets in the 'testflight' environment:$missing"
-            echo "Set them on the environment, not the repository, or this job cannot see them."
+            echo "::error::Missing secrets:$missing"
+            echo "Add them under Settings > Secrets and variables > Actions > Repository secrets,"
+            echo "with the same names as for Trio. See docs/ios-build-from-fork.md."
+            exit 1
+          fi
+          # Shape only, never the value. These are the two mistakes that otherwise show up an hour
+          # later as a signing error that does not name the secret.
+          if ! printf '%s' "$APPLE_TEAM_ID" | grep -qE '^[A-Z0-9]{10}$'; then
+            echo "::error::TEAMID must be the ten character team id (capital letters and digits), with no spaces."
+            exit 1
+          fi
+          if ! printf '%s' "$KEY" | grep -q 'BEGIN PRIVATE KEY'; then
+            echo "::error::FASTLANE_KEY must be the whole content of the .p8 file, including the BEGIN PRIVATE KEY and END PRIVATE KEY lines."
             exit 1
           fi
           echo "All four signing secrets are present."
+
+      # The Release link of the Kotlin framework needs more than 6 GB of Java heap (measured), and a
+      # free GitHub macOS runner has about 7 GB in all: it swaps for hours and is then stopped. So the
+      # project builds the heavy parts once per version on a bigger Mac and publishes them as a GitHub
+      # release (ios/scripts/package-prebuilt-ios.sh). This step takes the newest package whose
+      # commit is in this history and from which nothing that goes into it changed, checks its
+      # SHA-256 and unpacks it. The app itself is still built, signed and uploaded here, with the
+      # user's own Apple account. Forks do not copy releases, so they are read from the project.
+      #
+      # No fitting package: the job stops and says what to do. A repository with a big enough runner
+      # can set the variable AAPS_BUILD_KOTLIN_FROM_SOURCE to `true` to build everything from source.
+      - name: Get the prebuilt Kotlin framework
+        id: prebuilt
+        if: github.repository != 'nightscout/AndroidAPS'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREBUILT_REPO: ${{ vars.AAPS_PREBUILT_REPO || 'MTR93600/OpenApsAIMI' }}
+          FROM_SOURCE: ${{ vars.AAPS_BUILD_KOTLIN_FROM_SOURCE }}
+        run: |
+          set +e
+          bash ios/scripts/find-prebuilt-ios.sh
+          rc=$?
+          set -e
+          if [ "$rc" = 0 ]; then exit 0; fi
+          if [ "$rc" = 3 ] && [ "$FROM_SOURCE" = true ]; then
+            echo "::warning::No prebuilt package fits this commit: building the Kotlin framework from source (AAPS_BUILD_KOTLIN_FROM_SOURCE=true)."
+            exit 0
+          fi
+          if [ "$rc" = 3 ]; then
+            echo "::error::No prebuilt iOS engine fits this commit yet. Open your fork on GitHub and press 'Sync fork', then run again. If it still fails, the project has not published the engine for its newest version yet: try again later."
+          fi
+          exit 1
+
+      # This fork still links the UAM model through TensorFlow Lite C 2.4.0, built from source for
+      # the simulator (the iOS tests below) and for the device (the archive). The libraries are not
+      # in git: without these steps the first link fails and the job stops at "Test the iOS shell".
+      # Same steps, scripts and cache keys as ios-ci.yml, so the two workflows build the same bits.
+      # A branch that no longer links TFLite has no tfliteParity scripts: then these steps are skipped.
+      - name: Cache TFLite 2.4.0 iossimulator-arm64
+        if: steps.prebuilt.outputs.found != 'true' && hashFiles('plugins/aps/src/tfliteParity/uam24-common.sh') != ''
+        uses: actions/cache@v4
+        with:
+          path: |
+            plugins/aps/build/tflite-24-sim-arm64/libtensorflow-lite.a
+            plugins/aps/build/tflite-24-sim-arm64/flags.txt
+            plugins/aps/build/tflite-24-sim-arm64/compile-line.txt
+            plugins/aps/build/tflite-24-sim-arm64/clang-version.txt
+            plugins/aps/build/tflite-24-sim-arm64/archive.sha256
+          key: tflite-2.4.0-iossim-arm64-v3-${{ hashFiles('plugins/aps/src/tfliteParity/build-uam24-sim-arm64.sh', 'plugins/aps/src/tfliteParity/uam24-common.sh') }}
+
+      - name: Build TFLite C 2.4.0 for iossimulator-arm64
+        if: steps.prebuilt.outputs.found != 'true' && hashFiles('plugins/aps/src/tfliteParity/uam24-common.sh') != ''
+        # About 7 and 3 minutes when it works. A stuck download or runner fails here, not at the job limit.
+        timeout-minutes: 20
+        run: plugins/aps/src/tfliteParity/build-uam24-sim-arm64.sh
+
+      - name: Cache TFLite 2.4.0 iphoneos-arm64
+        if: steps.prebuilt.outputs.found != 'true' && hashFiles('plugins/aps/src/tfliteParity/uam24-common.sh') != ''
+        uses: actions/cache@v4
+        with:
+          path: |
+            plugins/aps/build/tflite-24-device-arm64/libtensorflow-lite.a
+            plugins/aps/build/tflite-24-device-arm64/flags.txt
+            plugins/aps/build/tflite-24-device-arm64/compile-line.txt
+            plugins/aps/build/tflite-24-device-arm64/clang-version.txt
+            plugins/aps/build/tflite-24-device-arm64/archive.sha256
+          key: tflite-2.4.0-iphoneos-arm64-v2-${{ hashFiles('plugins/aps/src/tfliteParity/build-uam24-device-arm64.sh', 'plugins/aps/src/tfliteParity/uam24-common.sh') }}
+
+      - name: Build TFLite C 2.4.0 for iphoneos-arm64
+        if: steps.prebuilt.outputs.found != 'true' && hashFiles('plugins/aps/src/tfliteParity/uam24-common.sh') != ''
+        # About 7 and 3 minutes when it works. A stuck download or runner fails here, not at the job limit.
+        timeout-minutes: 20
+        run: plugins/aps/src/tfliteParity/build-uam24-device-arm64.sh
+
+      - name: Assert simulator and device TFLite builds use the same flags
+        if: steps.prebuilt.outputs.found != 'true' && hashFiles('plugins/aps/src/tfliteParity/uam24-common.sh') != ''
+        run: plugins/aps/src/tfliteParity/check-uam24-flags.sh
 
       - name: Load jdk version
         run: |
@@ -167,6 +294,8 @@ jobs:
       # `GuardedByTest` is what keeps a protected action from running without a prompt, and shipping
       # that untested to testers is worse than shipping it untested to a simulator.
       - name: Test the iOS shell
+        # With the prebuilt package these tests already ran where the package was made.
+        if: steps.prebuilt.outputs.found != 'true'
         run: |
           set -o pipefail
           ./gradlew --console=plain --no-daemon \
@@ -175,6 +304,8 @@ jobs:
       # The task reports SKIPPED off macOS and the build still succeeds, so a green run proves
       # nothing on its own. Fail loudly if these ever stop executing here.
       - name: Assert the iOS tests really ran
+        # With the prebuilt package these tests already ran where the package was made.
+        if: steps.prebuilt.outputs.found != 'true'
         run: |
           if grep -qE '^> Task :ios:shell:iosSimulatorArm64Test (SKIPPED|NO-SOURCE)' ios-test.log; then
             echo "::error::iOS shell tests were skipped - this job is not testing anything."
@@ -191,15 +322,26 @@ jobs:
       - name: Generate the version numbers
         run: ./gradlew --console=plain --no-daemon :ios:shell:generateIosVersionXcconfig
 
-      - name: Provide the team id
+      # The team id, and outside nightscout/AndroidAPS the bundle id too: `app.aaps.client` is
+      # registered to the nightscout team, and no other team can sign it. Signing.xcconfig derives the
+      # second app (`<id>2`), the widget extensions and the App Group from AAPS_BUNDLE_ID.
+      - name: Provide the team id and the bundle id
         env:
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: echo "DEVELOPMENT_TEAM = $APPLE_TEAM_ID" > ios/app/Signing.local.xcconfig
+          TEAMID: ${{ secrets.TEAMID || secrets.APPLE_TEAM_ID }}
+          BUNDLE_ID_OVERRIDE: ${{ vars.AAPS_BUNDLE_ID }}
+        run: |
+          set -euo pipefail
+          BUNDLE_ID=$(bash .github/scripts/ios-bundle-id.sh)
+          {
+            echo "DEVELOPMENT_TEAM = $TEAMID"
+            echo "AAPS_BUNDLE_ID = $BUNDLE_ID"
+          } > ios/app/Signing.local.xcconfig
+          echo "::notice::Bundle ids of this build: ${BUNDLE_ID} (AAPS) and ${BUNDLE_ID}2 (AAPS2)"
 
       - name: Write the App Store Connect API key
         env:
-          KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
-          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          KEY: ${{ secrets.FASTLANE_KEY || secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          KEY_ID: ${{ secrets.FASTLANE_KEY_ID || secrets.APP_STORE_CONNECT_KEY_ID }}
         run: |
           mkdir -p "$RUNNER_TEMP/keys"
           printf '%s' "$KEY" > "$RUNNER_TEMP/keys/AuthKey_${KEY_ID}.p8"
@@ -207,8 +349,8 @@ jobs:
 
       - name: Archive
         env:
-          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          KEY_ID: ${{ secrets.FASTLANE_KEY_ID || secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID || secrets.APP_STORE_CONNECT_ISSUER_ID }}
         run: |
           set -o pipefail
           # -allowProvisioningUpdates lets Xcode create the distribution certificate and profile
@@ -227,9 +369,9 @@ jobs:
 
       - name: Export and upload to TestFlight
         env:
-          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEY_ID: ${{ secrets.FASTLANE_KEY_ID || secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID || secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.TEAMID || secrets.APPLE_TEAM_ID }}
         run: |
           set -o pipefail
           # `destination: upload` makes this step do the upload itself, so no separate altool call.
@@ -275,6 +417,16 @@ jobs:
           # The same rule the build itself follows: no config means no reporting, never no build.
           if [ ! -f "$PLIST" ]; then
             echo "::warning::no $PLIST, so this build has no crash reporting and nothing to symbolicate"
+            exit 0
+          fi
+          # A fork builds its own bundle id, and the committed GoogleService-Info.plist belongs to the
+          # nightscout Firebase project. Firebase does not start for another bundle id, so this build
+          # sends no crash reports, and its symbols must not go to somebody else's project.
+          APP_PLIST=$(find "$RUNNER_TEMP/${{ matrix.scheme }}.xcarchive/Products/Applications" -maxdepth 2 -name Info.plist | head -1)
+          BUILT_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PLIST")
+          FIREBASE_ID=$(/usr/libexec/PlistBuddy -c "Print :BUNDLE_ID" "$PLIST")
+          if [ "$BUILT_ID" != "$FIREBASE_ID" ]; then
+            echo "::notice::$BUILT_ID is not the Firebase app ($FIREBASE_ID), so no crash reporting and no symbol upload"
             exit 0
           fi
           if [ ! -x "$UPLOAD" ]; then

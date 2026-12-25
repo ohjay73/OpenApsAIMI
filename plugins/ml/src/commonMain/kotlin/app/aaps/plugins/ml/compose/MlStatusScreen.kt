@@ -48,8 +48,10 @@ import app.aaps.plugins.aimilearning.progress.ProgressCounter
 import app.aaps.plugins.aimilearning.registry.ModelState
 import app.aaps.plugins.aimilearning.training.TrainRunConstants
 import app.aaps.plugins.ml.MlStrings
+import app.aaps.plugins.ml.aimi.MlAimiTrial
 import app.aaps.plugins.ml.serving.ModelGestureResult
 import app.aaps.plugins.ml.training.MlTrainingLogEntry
+import kotlinx.datetime.LocalDate
 
 @Composable
 internal fun MlStatusScreen(
@@ -445,12 +447,12 @@ private fun ModelCard(
 
             SubTitle(MlStrings.ml_model_list_title)
             ModelList(
-                registry = model.registry,
+                section = model,
                 texts = texts,
-                kernelAvailable = model.kernelAvailable,
                 gestureRunning = gestureRunning,
                 onModelAction = { action, row -> onModelAction(model.host, action, row) }
             )
+            model.trial?.takeIf { it.allowed }?.let { trial -> TrialPart(trial, formatDateTime) }
             if (gestureRunning) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 SmallText(stringResource(MlStrings.ml_model_gesture_running))
@@ -485,12 +487,13 @@ private fun ModelCard(
 
 @Composable
 private fun ModelList(
-    registry: MlRegistryView,
+    section: MlModelSection,
     texts: ModelTexts,
-    kernelAvailable: Boolean,
     gestureRunning: Boolean,
     onModelAction: (MlModelAction, MlModelRow) -> Unit
 ) {
+    val registry = section.registry
+    val kernelAvailable = section.kernelAvailable
     when (registry) {
         MlRegistryView.NotReadable -> Text(
             text = stringResource(texts.listNotReadable),
@@ -514,7 +517,7 @@ private fun ModelList(
             )
             registry.rows.forEach { row ->
                 BodyText(stringResource(MlStrings.ml_model_row, row.shortId, stringResource(row.state.label(texts))))
-                val action = modelAction(row.state)
+                val action = rowAction(row, section)
                 if (action != null) {
                     OutlinedButton(
                         onClick = { onModelAction(action, row) },
@@ -524,10 +527,35 @@ private fun ModelList(
                     }
                 }
             }
-            if (!kernelAvailable && registry.rows.any { modelAction(it.state) == MlModelAction.TURN_ON }) {
+            if (!kernelAvailable && registry.rows.any { rowAction(it, section).let { a -> a == MlModelAction.TURN_ON || a == MlModelAction.USE_NOW } }) {
                 SmallText(stringResource(MlStrings.ml_model_turn_on_needs_engine))
             }
         }
+    }
+}
+
+/** Spec 7 D7-19: the direct trial of AIMI: what runs, the automatic stops and the per-day errors. */
+@Composable
+private fun TrialPart(trial: MlTrialView, formatDateTime: (Long) -> String) {
+    SubTitle(MlStrings.aimi_ml_aimi_direct_trial_title)
+    val start = trial.startMs
+    if (trial.shortId != null && start != null) BodyText(stringResource(MlStrings.ml_trial_running, trial.shortId, formatDateTime(start)))
+    else BodyText(stringResource(MlStrings.ml_trial_none))
+    SmallText(stringResource(MlStrings.ml_trial_stops, trial.stops.toInt()))
+    val stopMs = trial.lastStopMs
+    val reason = trial.lastStopReason
+    if (stopMs != null && reason != null) SmallText(stringResource(MlStrings.ml_trial_last_stop, formatDateTime(stopMs), stringResource(reason)))
+    trial.vetoEvents?.let { SmallText(stringResource(MlStrings.ml_trial_veto_events, it)) }
+    trial.daily.forEach { day ->
+        SmallText(
+            stringResource(
+                MlStrings.ml_trial_day_error,
+                LocalDate.fromEpochDays(day.day.toInt()).toString(),
+                MlAimiTrial.fmt2(day.modelMaeU),
+                MlAimiTrial.fmt2(day.referenceMaeU),
+                day.ticks,
+            )
+        )
     }
 }
 
@@ -581,15 +609,22 @@ private fun TrainingPart(training: MlTrainingSection, texts: TrainingTexts, form
                 )
             }
             last.split?.let { split ->
+                val tooLittle = last.result == MlTrainingResult.NOT_ENOUGH_DATA
                 SmallText(
-                    stringResource(
+                    if (tooLittle) stringResource(
                         MlStrings.ml_training_split,
                         split.trainRows, TrainRunConstants.MIN_TRAIN_ROWS,
                         split.validationRows, TrainRunConstants.MIN_VALIDATION_ROWS,
                         split.heldoutRows,
                     )
+                    else stringResource(MlStrings.ml_training_corpus, split.trainRows, split.validationRows, split.heldoutRows)
                 )
-                SmallText(stringResource(MlStrings.ml_training_split_why))
+                if (tooLittle) SmallText(stringResource(MlStrings.ml_training_split_why))
+                SmallText(stringResource(MlStrings.ml_training_profiles, split.regimeCount, split.currentRegimeRows))
+                split.currentRegimeSinceMs?.let { since ->
+                    SmallText(stringResource(MlStrings.ml_training_profile_change, formatDateTime(since), split.oldRegimeTrainRows))
+                    if (split.oldRegimeLeftOutRows > 0) SmallText(stringResource(MlStrings.ml_training_profile_change_not_used, split.oldRegimeLeftOutRows))
+                }
                 split.readyAtMs?.let { BodyText(stringResource(MlStrings.ml_training_ready_around, formatDateTime(it))) }
             }
             last.leftOut?.let { SmallText(stringResource(MlStrings.ml_training_left_out, it)) }
@@ -638,6 +673,7 @@ private fun MlTrainNowResult.label(): TextRef = when (this) {
     MlTrainNowResult.NO_ENGINE       -> MlStrings.ml_train_now_skipped_no_engine
     MlTrainNowResult.HELD            -> MlStrings.ml_train_now_skipped_held
     MlTrainNowResult.ALREADY_RUNNING -> MlStrings.ml_train_now_skipped_running
+    MlTrainNowResult.TRIAL_RUNNING   -> MlStrings.ml_train_now_skipped_trial
 }
 
 /** The training log of both hosts, newest first. The text can be selected, so the user can copy it for support. */
@@ -703,6 +739,16 @@ private fun ModelDialog(
                 stringResource(MlStrings.ml_model_turn_off_no_way_back)
             )
             confirm = MlStrings.ml_model_turn_off
+        }
+        is MlModelDialog.UseNow -> {
+            title = stringResource(MlStrings.ml_trial_warning_title)
+            paragraphs = listOf(stringResource(MlStrings.ml_trial_warning_text))
+            confirm = MlStrings.ml_trial_confirm
+        }
+        is MlModelDialog.StopTrial -> {
+            title = stringResource(MlStrings.ml_trial_turn_off)
+            paragraphs = listOf(stringResource(MlStrings.ml_trial_stop_text))
+            confirm = MlStrings.ml_trial_turn_off
         }
     }
     AlertDialog(
@@ -843,7 +889,6 @@ private fun MlOutcomeKind.label(texts: ModelTexts): TextRef = when (this) {
     MlOutcomeKind.ACTIVE_NOT_BOUND -> MlStrings.ml_outcome_active_not_bound
     MlOutcomeKind.ACTIVE_STALE     -> MlStrings.ml_outcome_active_stale
     MlOutcomeKind.MISSING_INPUT    -> MlStrings.ml_outcome_missing_input
-    MlOutcomeKind.PLAN_NOT_VALID   -> MlStrings.ml_outcome_plan_not_valid
     MlOutcomeKind.KERNEL_FAILED    -> MlStrings.ml_outcome_kernel_failed
     MlOutcomeKind.NON_FINITE       -> MlStrings.ml_outcome_non_finite
     MlOutcomeKind.MAX_SMB_UNKNOWN  -> MlStrings.ml_outcome_max_smb_unknown
@@ -857,6 +902,7 @@ private fun MlTrainingResult.label(): TextRef = when (this) {
     MlTrainingResult.MODEL_ADDED           -> MlStrings.ml_training_result_model_added
     MlTrainingResult.NOT_ENOUGH_DATA       -> MlStrings.ml_training_result_not_enough_data
     MlTrainingResult.KERNEL_FAILED         -> MlStrings.ml_training_result_kernel_failed
+    MlTrainingResult.NO_BETTER_MODEL       -> MlStrings.ml_training_result_no_better_model
     MlTrainingResult.MODEL_NOT_ACCEPTED    -> MlStrings.ml_training_result_model_not_accepted
     MlTrainingResult.REGISTRY_NOT_READABLE -> MlStrings.ml_training_result_registry_not_readable
     MlTrainingResult.REGISTRY_REFUSED      -> MlStrings.ml_training_result_registry_refused
@@ -870,14 +916,18 @@ private fun MlTrainingResult.label(): TextRef = when (this) {
 }
 
 private fun MlModelAction.label(): TextRef = when (this) {
-    MlModelAction.TURN_ON  -> MlStrings.ml_model_turn_on
-    MlModelAction.TURN_OFF -> MlStrings.ml_model_turn_off
+    MlModelAction.TURN_ON    -> MlStrings.ml_model_turn_on
+    MlModelAction.TURN_OFF   -> MlStrings.ml_model_turn_off
+    MlModelAction.USE_NOW    -> MlStrings.ml_trial_use_now
+    MlModelAction.STOP_TRIAL -> MlStrings.ml_trial_turn_off
 }
 
 private fun MlGestureNotice.label(texts: ModelTexts): TextRef = when (result) {
     ModelGestureResult.DONE               -> when (action) {
-        MlModelAction.TURN_ON  -> MlStrings.ml_model_notice_on_done
-        MlModelAction.TURN_OFF -> texts.noticeOffDone
+        MlModelAction.TURN_ON    -> MlStrings.ml_model_notice_on_done
+        MlModelAction.TURN_OFF   -> texts.noticeOffDone
+        MlModelAction.USE_NOW    -> MlStrings.ml_trial_notice_started
+        MlModelAction.STOP_TRIAL -> MlStrings.ml_trial_notice_stopped
     }
     ModelGestureResult.LIST_NOT_READABLE  -> MlStrings.ml_model_notice_list_not_readable
     ModelGestureResult.LIST_CHANGED       -> MlStrings.ml_model_notice_list_changed
@@ -889,6 +939,7 @@ private fun MlGestureNotice.label(texts: ModelTexts): TextRef = when (result) {
     ModelGestureResult.TOO_SOON           -> MlStrings.ml_model_notice_too_soon
     ModelGestureResult.NOT_SAVED          -> MlStrings.ml_model_notice_not_saved
     ModelGestureResult.OFF_LIST_NOT_SAVED -> texts.noticeOffListNotSaved
+    ModelGestureResult.BASELINE_MISSING   -> MlStrings.ml_trial_baseline_missing
 }
 
 private fun CoverageLevel.label(): TextRef = when (this) {

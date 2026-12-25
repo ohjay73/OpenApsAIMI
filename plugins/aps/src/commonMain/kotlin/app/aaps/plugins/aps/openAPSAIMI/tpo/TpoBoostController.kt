@@ -7,6 +7,7 @@ import app.aaps.core.interfaces.aps.AimiBoostState
 import app.aaps.core.interfaces.aps.AimiBoostUnavailableReason
 import app.aaps.core.interfaces.aps.Loop
 import app.aaps.core.interfaces.concurrent.aapsIoDispatcher
+import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.plugin.ActivePlugin
@@ -16,8 +17,11 @@ import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.plugins.aps.openAPSAIMI.OpenAPSAIMIPlugin
 import app.aaps.plugins.aps.openAPSAIMI.aimiWallClockMs
 import dev.zacsweers.metro.AppScope
+import dev.zacsweers.metro.BindingContainer
 import dev.zacsweers.metro.ContributesBinding
+import dev.zacsweers.metro.ContributesTo
 import dev.zacsweers.metro.Inject
+import dev.zacsweers.metro.Provides
 import dev.zacsweers.metro.SingleIn
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -43,6 +47,7 @@ import kotlinx.coroutines.flow.stateIn
 @Inject
 class TpoBoostController(
     private val tpo: TpoOrchestrator,
+    private val config: Config,
     private val activePlugin: ActivePlugin,
     private val loop: Loop,
     private val profileFunction: ProfileFunction,
@@ -116,6 +121,7 @@ class TpoBoostController(
     }
 
     private suspend fun reason(nowMs: Long): AimiBoostUnavailableReason? = TpoBoostEligibility.check(
+        runsTheLoop = config.APS,
         isAimi = activePlugin.activeAPS is OpenAPSAIMIPlugin,
         loopClosed = loop.runningMode() == RM.Mode.CLOSED_LOOP,
         tick = tpo.lastBoostTick,
@@ -135,4 +141,20 @@ class TpoBoostController(
         const val REFRESH_MS = 30_000L
         const val STOP_TIMEOUT_MS = 5_000L
     }
+}
+
+/**
+ * Gives the Boost also as `AimiBoostControl?`.
+ *
+ * `ClientControlReceiver` takes `AimiBoostControl? = null`, because the desktop client has no AIMI. For Metro a
+ * nullable type is a different key from the plain one, so without this binding it would always use the default
+ * `null`, and the master would refuse every Boost a follower sends without a word. A graph that excludes
+ * [TpoBoostController] must exclude this container too.
+ */
+@ContributesTo(AppScope::class)
+@BindingContainer
+object AimiBoostOptionalBinding {
+
+    @Provides
+    fun optionalAimiBoostControl(boostControl: AimiBoostControl): AimiBoostControl? = boostControl
 }

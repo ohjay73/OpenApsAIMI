@@ -55,6 +55,12 @@ enum class MlTrainingSkip {
 
     /** A run is already going on. */
     ALREADY_RUNNING,
+
+    /**
+     * Spec 7 D7-19: an AIMI direct trial runs. A new model would replace the trial model (an older
+     * challenger is rejected and its file deleted), so the training waits until the trial ends.
+     */
+    TRIAL_RUNNING,
 }
 
 /** The result of [MlTrainingWorker.runIfDue]. */
@@ -71,14 +77,16 @@ sealed interface MlTrainingCheck {
  * challenger (spec 2 section 3, spec 7 section 7, lot C). A SHADOW model never changes a dose: its
  * answer is only recorded. Only a gesture of the user can turn a model on.
  *
- * Two hosts, one worker each, with their own stored state ([MlTrainingHost]):
- * - [MlTrainingHost.AIMI]: VALUE models from the VALUE corpus, driven by the AIMI tick;
- * - [MlTrainingHost.OPENAPS_SMB]: RESIDUAL models from the RESIDUAL corpus, driven by the OpenAPS
- *   SMB tick. The run also stores the training reference (median and mean of the labels) with the
- *   model, for the shadow evaluation and the promotion rule.
+ * Two hosts, one worker each, with their own stored state ([MlTrainingHost]). Both train RESIDUAL
+ * models (spec 7 D7-18), each on the features of its own schema:
+ * - [MlTrainingHost.AIMI]: from the AIMI RESIDUAL corpus (`aimi-uam-v1`), driven by the AIMI tick;
+ * - [MlTrainingHost.OPENAPS_SMB]: from the RESIDUAL corpus (`aimi-smb-core-v1`), driven by the
+ *   OpenAPS SMB tick.
+ * The run also stores the training reference (median and mean of the labels) with the model, for
+ * the shadow evaluation and the promotion rule.
  *
  * When it runs: [onTick] is called on each loop tick of the host (the periodic path both platforms
- * already have, the same that drives `MlValueModelHolder`). On the tick it only compares two times and, at
+ * already have, the same that drives the model holders). On the tick it only compares two times and, at
  * most every [CHECK_EVERY_MS], posts [runIfDue] on [scope] (the IO dispatcher in the app). Nothing
  * heavy ever runs on the tick thread. The kernel trains on its own native thread; this class only
  * asks for its status every [pollEveryMs], with `delay`, so no thread is blocked while it waits.
@@ -105,9 +113,8 @@ sealed interface MlTrainingCheck {
  * [TrainingOutcome] ([MlTrainingState.saveOutcome]) and written to the log with its kernel code.
  *
  * [commitRegistry] is the compare and swap write of the registry. In the app it is
- * [app.aaps.plugins.ml.value.MlValueModelHolder.commitTrainedModel] for AIMI and
- * [app.aaps.plugins.ml.residual.MlResidualModelHolder.commitTrainedModel] for OpenAPS SMB: it runs
- * under the same lock as every other registry write of that host in this process, so no other
+ * [app.aaps.plugins.ml.residual.MlResidualModelHolder.commitTrainedModel] of the holder of the
+ * host: it runs under the same lock as every other registry write of that host in this process, so no other
  * writer can write between the check of the bytes and the write.
  */
 class MlTrainingWorker(
@@ -128,6 +135,18 @@ class MlTrainingWorker(
     private val host: MlTrainingHost = MlTrainingHost.AIMI,
     /** The training log of the status screen ([MlTrainingLog]). */
     private val events: MlTrainingEvents = MlTrainingEvents { _, _ -> },
+    /**
+     * Spec 7 D7-19: true while a direct trial runs on this host. An automatic run waits for the end of
+     * the trial; a run asked by the user goes on, because [protectedModelIds] keeps the file of the
+     * model that is being tried.
+     */
+    private val trialRunning: () -> Boolean = { false },
+    /**
+     * The models that are served right now: the active one and the one of a direct trial. A new
+     * challenger supersedes them in the registry but never deletes their file
+     * (`RegistryMachine.addChallenger`), so a model the user is judging survives a training run.
+     */
+    private val protectedModelIds: () -> Set<String> = { emptySet() },
 ) {
 
     /** Made on the worker at the first run: on Android the folder choice may touch the disk. */
@@ -147,6 +166,13 @@ class MlTrainingWorker(
      */
     private var holdSetAtMs = Long.MIN_VALUE
     private var holdCheckAfterMs = Long.MIN_VALUE
+
+    /**
+     * How the corpus of the run in progress was cut ([splitText]), or null before it is known. Added
+     * to the detail of every outcome of that run, so the screen can show it whatever the result was.
+     * Written only under [running].
+     */
+    private var lastSplitText: String? = null
 
     /**
      * The reason of the last check that did not start a run, or null after a run. A skip is written to
@@ -177,10 +203,13 @@ class MlTrainingWorker(
 
     /**
      * The "train now" button of the status screen: the same run as [runIfDue], without the wait of
-     * 24 hours since the last run. Every other rule stays: the plugin must be on, the kernel must be
-     * there, a model in silent evaluation keeps its place, and the data must be enough. The new model
-     * is a SHADOW challenger like any other: it changes no dose. The run counts as the run of the day.
-     * Off the main thread only.
+     * 24 hours, without the wait of a model in silent evaluation, and during a direct trial. The
+     * plugin must be on, the kernel must be there, and the data must be enough.
+     *
+     * The model in silent evaluation is replaced, which is what training means. A model that is being
+     * served keeps its file ([protectedModelIds]), so a direct trial goes on with the model the user
+     * is judging. The new model is a SHADOW challenger like any other: it changes no dose. The run
+     * counts as the run of the day. Off the main thread only.
      */
     suspend fun runNow(): MlTrainingCheck {
         events.add(host.hostId, "Training asked by the user")
@@ -228,13 +257,16 @@ class MlTrainingWorker(
 
     private suspend fun check(manual: Boolean): MlTrainingCheck {
         if (!isPluginEnabled()) return MlTrainingCheck.Skipped(MlTrainingSkip.PLUGIN_OFF)
+        // A run asked by the user is not stopped by the trial or by the hold: the file of a model that
+        // is served is kept ([protectedModelIds]), so nothing the user is judging is lost.
+        if (trialRunning() && !manual) return MlTrainingCheck.Skipped(MlTrainingSkip.TRIAL_RUNNING)
         val startMs = now()
         if (!manual && !TrainingRules.isDue(startMs, state.lastStartMs())) return MlTrainingCheck.Skipped(MlTrainingSkip.NOT_DUE)
         // A clock that went back ends the hold early: the registry is then read again.
-        if (startMs >= holdSetAtMs && startMs < holdCheckAfterMs) return MlTrainingCheck.Skipped(MlTrainingSkip.CHALLENGER_IN_EVALUATION)
+        if (!manual && startMs >= holdSetAtMs && startMs < holdCheckAfterMs) return MlTrainingCheck.Skipped(MlTrainingSkip.CHALLENGER_IN_EVALUATION)
         if (!kernel.isAvailable) return MlTrainingCheck.Skipped(MlTrainingSkip.KERNEL_MISSING)
         val registry = RegistryFiles.loadWithHash(store, host.hostId)?.registry
-        if (registry != null && TrainingRules.challengerKeepsItsPlace(registry, startMs)) {
+        if (!manual && registry != null && TrainingRules.challengerKeepsItsPlace(registry, startMs)) {
             // Read the registry again at the latest end of the hold, or sooner, so a challenger that
             // is removed, rejected or found not better in between does not stop the training longer.
             val holdEnd = TrainingRules.challengerHoldEndsAtMs(registry) ?: startMs
@@ -244,6 +276,7 @@ class MlTrainingWorker(
         }
         // From here the run counts, whatever happens next: at most one run per 24 hours.
         state.saveLastStartMs(startMs)
+        lastSplitText = null
         val outcome = try {
             train(startMs, registry)
         } catch (e: CancellationException) {
@@ -279,7 +312,8 @@ class MlTrainingWorker(
         val leftOut = corpus.leftOut.toString().ifEmpty { "-" }
         // The kernel keeps the last 7 days aside and cuts the rest (TrainingSplit): 2000 rows are not
         // enough on their own. A run the kernel would refuse for its split is not started.
-        val split = TrainingSplit.estimate(corpus.rowTimesMs, startMs, corpus.rowNative)
+        val split = TrainingSplit.estimate(corpus.rowTimesMs, startMs, corpus.rowNative, corpus.rowRegimeIds, corpus.rowIncoherent)
+        lastSplitText = splitText(split)
         if (!TrainingRules.enoughRows(labelled) || !split.enough) {
             return outcome(
                 startMs, TrainingOutcomeKind.NOT_ENOUGH_DATA, corpusRows = labelled,
@@ -424,7 +458,8 @@ class MlTrainingWorker(
                 if (fileWritten) removeIfUnknown(path, modelId)
                 return outcome(startMs, TrainingOutcomeKind.REGISTRY_NOT_READABLE, modelId = modelId, corpusRows = rows, detail = "the registry of ${host.hostId} cannot be read")
             }
-            when (val decision = RegistryMachine.addChallenger(read.registry, challenger, now())) {
+            val protected = runCatching { protectedModelIds() }.getOrDefault(emptySet())
+            when (val decision = RegistryMachine.addChallenger(read.registry, challenger, now(), protected)) {
                 is RegistryOutcome.Refused -> {
                     if (fileWritten) removeIfUnknown(path, modelId)
                     return outcome(
@@ -488,7 +523,13 @@ class MlTrainingWorker(
         modelId: String? = null,
         corpusRows: Int? = null,
         detail: String = "",
-    ) = TrainingOutcome(atMs, kind, failureCode, modelId, corpusRows, TrainingOutcomeText.cleanDetail(detail))
+    ): TrainingOutcome {
+        // Every outcome of a run that read the corpus carries how it was cut, so the screen can say
+        // what the training learned from, and not only when there was too little data.
+        val split = lastSplitText?.takeIf { !detail.contains(SPLIT_MARKER) }
+        val full = listOfNotNull(detail.takeIf { it.isNotEmpty() }, split).joinToString(" ")
+        return TrainingOutcome(atMs, kind, failureCode, modelId, corpusRows, TrainingOutcomeText.cleanDetail(full))
+    }
 
     companion object {
 
@@ -497,14 +538,19 @@ class MlTrainingWorker(
 
         /**
          * [split] as `Split: train=680/1500 val=170/400 heldout=2020 missing=1320 readyAt=1796...`
-         * (`readyAt` only when it is known). Read back by the status screen ([parseSplit]).
+         * (`readyAt` only when it is known). After a profile change (spec 7 D7-17) it ends with
+         * `since=1796... old=520 oldOut=0 washout=72`. Read back by the status screen ([parseSplit]).
          */
         fun splitText(split: TrainingSplit): String = buildString {
             append(SPLIT_MARKER)
             append("train=${split.trainRows}/${TrainRunConstants.MIN_TRAIN_ROWS} ")
             append("val=${split.validationRows}/${TrainRunConstants.MIN_VALIDATION_ROWS} ")
             append("heldout=${split.heldoutRows} missing=${split.missingRows}")
+            append(" regimes=${split.regimeCount} cur=${split.currentRegimeRows}")
             split.readyAtMs?.let { append(" readyAt=$it") }
+            split.currentRegimeSinceMs?.let {
+                append(" since=$it old=${split.oldRegimeTrainRows} oldOut=${split.oldRegimeLeftOutRows} washout=${split.washoutRows}")
+            }
         }
 
         /** The numbers [splitText] wrote in [detail], or null when there are none. */
@@ -518,7 +564,14 @@ class MlTrainingWorker(
             val train = fields["train"]?.substringBefore('/')?.toIntOrNull() ?: return null
             val validation = fields["val"]?.substringBefore('/')?.toIntOrNull() ?: return null
             val heldout = fields["heldout"]?.toIntOrNull() ?: return null
-            return StoredSplit(train, validation, heldout, fields["missing"]?.toIntOrNull() ?: 0, fields["readyAt"]?.toLongOrNull())
+            return StoredSplit(
+                train, validation, heldout, fields["missing"]?.toIntOrNull() ?: 0, fields["readyAt"]?.toLongOrNull(),
+                currentRegimeSinceMs = fields["since"]?.toLongOrNull(),
+                oldRegimeTrainRows = fields["old"]?.toIntOrNull() ?: 0,
+                oldRegimeLeftOutRows = (fields["oldOut"]?.toIntOrNull() ?: 0) + (fields["washout"]?.toIntOrNull() ?: 0),
+                regimeCount = fields["regimes"]?.toIntOrNull() ?: 1,
+                currentRegimeRows = fields["cur"]?.toIntOrNull() ?: 0,
+            )
         }
 
         /** [ms] as `13 h 10 min`, or `0 min` when it is over. */
@@ -554,4 +607,20 @@ class MlTrainingWorker(
  * The split numbers of a run that stopped for its split, read back from the stored detail
  * ([MlTrainingWorker.parseSplit]). [readyAtMs] is when the missing rows are expected, or null.
  */
-data class StoredSplit(val trainRows: Int, val validationRows: Int, val heldoutRows: Int, val missingRows: Int, val readyAtMs: Long?)
+data class StoredSplit(
+    val trainRows: Int,
+    val validationRows: Int,
+    val heldoutRows: Int,
+    val missingRows: Int,
+    val readyAtMs: Long?,
+    /** First row of the current profile when an older profile is in the window (spec 7 D7-17), else null. */
+    val currentRegimeSinceMs: Long? = null,
+    /** Rows of the older profiles the training learns from. */
+    val oldRegimeTrainRows: Int = 0,
+    /** Rows of the older profiles not used, the 6 hours after each change included. */
+    val oldRegimeLeftOutRows: Int = 0,
+    /** How many profiles the 90-day window holds, 1 when it never changed by 10 % or more. */
+    val regimeCount: Int = 1,
+    /** Labelled rows of the current profile, before any cut. */
+    val currentRegimeRows: Int = 0,
+)

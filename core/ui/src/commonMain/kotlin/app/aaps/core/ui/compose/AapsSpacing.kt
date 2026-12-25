@@ -43,6 +43,11 @@ object AapsSpacing {
     // Trend arrow drawn next to a BG value
     val trendArrowSize = 20.dp
 
+    // Spinner shown inside a Button while its action runs. Small enough not to grow the button,
+    // and a thin stroke, because the default 4 dp reads as a blob at this size.
+    val buttonSpinnerSize = 18.dp
+    val buttonSpinnerStrokeWidth = 2.dp
+
     // Space below the last item of a list on a screen with a FloatingActionButton (56 dp button, 16 dp margin,
     // 16 dp gap), so the button never covers that item when the list is scrolled to the end
     val fabClearance = 88.dp
@@ -57,6 +62,9 @@ object AapsSpacing {
     val chipHeight = 35.dp
     val chipIconSize = 24.dp
     val chipProgressHeight = 3.dp
+
+    // A small icon beside a label, as beside the IOB and COB names over their big numbers
+    val smallIconSize = 16.dp
 
     /** Widest column a form or status screen should occupy on a tablet. */
     val readableContentMaxWidth = 560.dp

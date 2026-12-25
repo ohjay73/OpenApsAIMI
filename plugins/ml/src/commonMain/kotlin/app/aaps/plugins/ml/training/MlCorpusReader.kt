@@ -7,17 +7,18 @@ import app.aaps.core.interfaces.aps.ml.MlSampleRow
 import app.aaps.core.interfaces.aps.ml.MlSampleStore
 import app.aaps.plugins.aimilearning.corpus.CorpusEncoder
 import app.aaps.plugins.aimilearning.corpus.CorpusHeadMode
+import app.aaps.plugins.aimilearning.corpus.CorpusMarker
 import app.aaps.plugins.aimilearning.corpus.CorpusProvenance
 import app.aaps.plugins.aimilearning.corpus.CorpusRow
 import app.aaps.plugins.aimilearning.corpus.CorpusSchema
+import app.aaps.plugins.aimilearning.corpus.residual.AimiResidualCorpusBuilder
 import app.aaps.plugins.aimilearning.corpus.residual.ResidualCorpusBuilder
-import app.aaps.plugins.aimilearning.corpus.value.ValueCorpusBuilder
 import app.aaps.plugins.aimilearning.registry.ResidualTrainingReference
 import app.aaps.plugins.ml.HostRegimeIds
 import app.aaps.plugins.ml.MlRegimeEventSource
 import app.aaps.plugins.ml.hostRegimeIds
+import app.aaps.plugins.ml.toAimiResidualCorpusSample
 import app.aaps.plugins.ml.toResidualCorpusSample
-import app.aaps.plugins.ml.toValueCorpusSample
 
 /** Samples read from the store in one go when the corpus is built. About 1.4 days of a 1-minute CGM. */
 internal const val CORPUS_PAGE_ROWS = 2_000
@@ -34,6 +35,9 @@ internal const val CORPUS_PAGE_ROWS = 2_000
  * @property rowTimesMs the time of each row with a label, in corpus order (oldest first), for
  *   [app.aaps.plugins.aimilearning.training.TrainingSplit]
  * @property rowNative for each row of [rowTimesMs]: true when it was recorded live
+ * @property rowRegimeIds for each row of [rowTimesMs]: its regime id
+ * @property rowIncoherent for each row of [rowTimesMs]: true when its regime is marked incoherent
+ *   ([CorpusMarker.REGIME_INCOHERENT])
  */
 internal class EncodedCorpus(
     val labelledRows: Int,
@@ -42,13 +46,17 @@ internal class EncodedCorpus(
     val leftOut: LeftOut = LeftOut(),
     val rowTimesMs: LongArray = LongArray(0),
     val rowNative: BooleanArray = BooleanArray(0),
+    val rowRegimeIds: IntArray = IntArray(0),
+    val rowIncoherent: BooleanArray = BooleanArray(0),
 )
 
-/** The time and the origin of each labelled row, in primitive arrays (16 bytes or less per row). */
+/** The time, the origin and the regime of each labelled row, in primitive arrays (16 bytes or less per row). */
 internal class RowTimes {
 
     private var times = LongArray(1_024)
     private var native = BooleanArray(1_024)
+    private var regimes = IntArray(1_024)
+    private var incoherent = BooleanArray(1_024)
     private var size = 0
 
     fun add(rows: List<CorpusRow>) {
@@ -56,9 +64,13 @@ internal class RowTimes {
             if (size == times.size) {
                 times = times.copyOf(size * 2)
                 native = native.copyOf(size * 2)
+                regimes = regimes.copyOf(size * 2)
+                incoherent = incoherent.copyOf(size * 2)
             }
             times[size] = row.timestampMs
             native[size] = row.provenance == CorpusProvenance.NATIVE
+            regimes[size] = row.regimeId
+            incoherent[size] = row.markers and CorpusMarker.REGIME_INCOHERENT != 0
             size++
         }
     }
@@ -66,6 +78,10 @@ internal class RowTimes {
     fun times(): LongArray = times.copyOf(size)
 
     fun native(): BooleanArray = native.copyOf(size)
+
+    fun regimes(): IntArray = regimes.copyOf(size)
+
+    fun incoherent(): BooleanArray = incoherent.copyOf(size)
 }
 
 /**
@@ -91,10 +107,13 @@ internal class LeftOut {
 }
 
 /**
- * Reads the samples of [hostId] in [fromMs]..[toMs] and builds the encoded VALUE corpus (AIMI host)
- * with [readCorpusPages]. Pending rows are left out ([isPending]).
+ * Reads the samples of [hostId] in [fromMs]..[toMs] and builds the encoded AIMI RESIDUAL corpus
+ * (spec 7 D7-18: schema `aimi-uam-v1`, head RESIDUAL) with [readCorpusPages] and
+ * [AimiResidualCorpusBuilder]. Pending rows are left out ([isPending]). Like the OpenAPS SMB reader
+ * it keeps the label of each row that counts for the training reference
+ * ([ResidualTrainingReference.countsRow]).
  */
-internal suspend fun readValueCorpus(
+internal suspend fun readAimiResidualCorpus(
     samples: MlSampleStore,
     regimeEvents: MlRegimeEventSource,
     hostId: String,
@@ -102,22 +121,27 @@ internal suspend fun readValueCorpus(
     toMs: Long,
     pageRows: Int = CORPUS_PAGE_ROWS,
 ): EncodedCorpus {
+    val labels = LabelList()
     val leftOut = LeftOut()
     val rowTimes = RowTimes()
     // The AIMI host has no imported rows (live loop only), so the first native row is not needed here.
     val pages = readCorpusPages(samples, regimeEvents, hostId, fromMs, toMs, pageRows) { page, regimes, _ ->
-        val corpusSamples = page.mapNotNull { row -> row.corpusSampleOrNull(regimes, leftOut) { regime -> row.toValueCorpusSample(regime) } }
-        val built = ValueCorpusBuilder.build(corpusSamples)
+        val corpusSamples = page.mapNotNull { row -> row.corpusSampleOrNull(regimes, leftOut) { regime -> row.toAimiResidualCorpusSample(regime, regimes.isIncoherent(regime)) } }
+        val built = AimiResidualCorpusBuilder.build(corpusSamples)
         leftOut.addAll(built.excluded)
         rowTimes.add(built.rows)
+        built.rows.forEach { if (ResidualTrainingReference.countsRow(it)) labels.add(it.label) }
         PagePart(labelledRows = built.rows.size, bytes = CorpusEncoder.encodeRows(CorpusSchema.AIMI_UAM_V1, built.rows))
     }
     return EncodedCorpus(
         labelledRows = pages.labelledRows,
-        bytes = CorpusEncoder.assemble(CorpusSchema.AIMI_UAM_V1, CorpusHeadMode.VALUE, hostId, pages.rowsInTable, pages.parts),
+        bytes = CorpusEncoder.assemble(CorpusSchema.AIMI_UAM_V1, CorpusHeadMode.RESIDUAL, hostId, pages.rowsInTable, pages.parts),
+        residualReference = ResidualTrainingReference.fromLabels(labels.values, labels.size),
         leftOut = leftOut,
         rowTimesMs = rowTimes.times(),
         rowNative = rowTimes.native(),
+        rowRegimeIds = rowTimes.regimes(),
+        rowIncoherent = rowTimes.incoherent(),
     )
 }
 
@@ -150,7 +174,7 @@ internal suspend fun readResidualCorpus(
             if (row.isImportedTwin(firstNativeMs)) {
                 leftOut.add(LEFT_OUT_IMPORTED_TWIN)
                 null
-            } else row.corpusSampleOrNull(regimes, leftOut) { regime -> row.toResidualCorpusSample(regime) }
+            } else row.corpusSampleOrNull(regimes, leftOut) { regime -> row.toResidualCorpusSample(regime, regimes.isIncoherent(regime)) }
         }
         val built = ResidualCorpusBuilder.build(corpusSamples)
         leftOut.addAll(built.excluded)
@@ -165,6 +189,8 @@ internal suspend fun readResidualCorpus(
         leftOut = leftOut,
         rowTimesMs = rowTimes.times(),
         rowNative = rowTimes.native(),
+        rowRegimeIds = rowTimes.regimes(),
+        rowIncoherent = rowTimes.incoherent(),
     )
 }
 
@@ -259,7 +285,7 @@ internal class CorpusPages(val labelledRows: Int, val rowsInTable: Int, val part
  *
  * Expected peak for 130 000 rows of a 1-minute CGM (90 days): step 1 about 20 to 40 MB for a short
  * moment (the small rows, their regime inputs and the timeline), then about 2 MB of regime ids, one
- * page of about 5 MB, and the encoded rows (152 bytes each for the VALUE schema, about 20 MB at
+ * page of about 5 MB, and the encoded rows (152 bytes each for the `aimi-uam-v1` schema, about 20 MB at
  * most). The last step holds the parts and the joined buffer together, about 40 MB. Before this, the
  * whole window of every host was held as full objects several times over: several hundred MB.
  *

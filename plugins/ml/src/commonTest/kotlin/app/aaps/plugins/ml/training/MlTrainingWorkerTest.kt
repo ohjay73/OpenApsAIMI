@@ -8,10 +8,10 @@ import app.aaps.core.interfaces.aps.ml.MlSampleRow
 import app.aaps.core.interfaces.aps.ml.MlSampleStore
 import app.aaps.plugins.aimilearning.corpus.CorpusEncoder
 import app.aaps.plugins.aimilearning.corpus.CorpusHeadMode
+import app.aaps.plugins.aimilearning.corpus.CorpusMarker
 import app.aaps.plugins.aimilearning.corpus.CorpusSchema
-import app.aaps.plugins.aimilearning.corpus.value.ValueCorpusBuilder
+import app.aaps.plugins.aimilearning.corpus.residual.AimiResidualCorpusBuilder
 import app.aaps.plugins.aimilearning.enrich.ExclusionFlags
-import app.aaps.plugins.aimilearning.inference.ValueModelInputPlan
 import app.aaps.plugins.aimilearning.registry.HeadMode
 import app.aaps.plugins.aimilearning.registry.HostModelKind
 import app.aaps.plugins.aimilearning.registry.ModelFileStore
@@ -40,7 +40,7 @@ import app.aaps.plugins.ml.kernel.ModelInfo
 import app.aaps.plugins.ml.kernel.TrainRunId
 import app.aaps.plugins.ml.kernel.TrainRunOutput
 import app.aaps.plugins.ml.kernel.TrainStatus
-import app.aaps.plugins.ml.toValueCorpusSample
+import app.aaps.plugins.ml.toAimiResidualCorpusSample
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
@@ -205,7 +205,7 @@ class MlTrainingWorkerTest {
         override fun readModelInfo(modelBytes: ByteArray, hostId: String): KernelResult<ModelInfo> = KernelResult.Ok(
             ModelInfo(
                 hostId = hostId,
-                headMode = HeadMode.VALUE,
+                headMode = HeadMode.RESIDUAL,
                 schemaId = AimiUamFeatureSchemaV1.SCHEMA_ID,
                 featureCount = AimiUamFeatureSchemaV1.FEATURE_COUNT,
                 modelVersion = modelVersion,
@@ -214,8 +214,8 @@ class MlTrainingWorkerTest {
                 datasetFingerprint = Sha256.fingerprint(lastCorpus ?: ByteArray(0)),
                 artifactSha256 = Sha256.fingerprint(modelBytes),
                 artifactSizeBytes = modelBytes.size.toLong(),
-                blockMask = ValueModelInputPlan.STEPS_KEPT_GATE_PASSED_BIT,
-                stepsMissingPermille = 40,
+                blockMask = 0,
+                stepsMissingPermille = 0,
             )
         )
 
@@ -226,7 +226,7 @@ class MlTrainingWorkerTest {
 
     // ---- helpers ----------------------------------------------------------------------------
 
-    /** A synthetic AIMI VALUE sample that passes every corpus filter. */
+    /** A synthetic AIMI sample that passes every corpus filter. */
     private fun sample(timestamp: Long) = MlSample(
         timestamp = timestamp,
         utcOffset = 0L,
@@ -463,10 +463,10 @@ class MlTrainingWorkerTest {
         val store = MemoryStore()
         val bytes = "synthetic-model-old".encodeToByteArray()
         val old = NewChallenger(
-            modelId = "old", schemaId = AimiUamFeatureSchemaV1.SCHEMA_ID, headMode = HeadMode.VALUE, modelVersion = 1,
+            modelId = "old", schemaId = AimiUamFeatureSchemaV1.SCHEMA_ID, headMode = HeadMode.RESIDUAL, modelVersion = 1,
             formatVersion = 1, trainingRunId = "run-old", datasetFingerprint = Sha256.fingerprint("corpus-old".encodeToByteArray()),
             artifactSha256 = Sha256.fingerprint(bytes), artifactSizeBytes = bytes.size.toLong(),
-            blockMask = ValueModelInputPlan.STEPS_KEPT_GATE_PASSED_BIT, stepsMissingPermille = 40,
+            blockMask = 0, stepsMissingPermille = 0,
         )
         val empty = assertNotNull(ModelRegistry.empty(host))
         store.putRegistry(assertIs<RegistryOutcome.Applied>(RegistryMachine.addChallenger(empty, old, t0 - 3 * day)).registry)
@@ -482,10 +482,10 @@ class MlTrainingWorkerTest {
         val store = MemoryStore()
         val bytes = "synthetic-model-old".encodeToByteArray()
         val old = NewChallenger(
-            modelId = "old", schemaId = AimiUamFeatureSchemaV1.SCHEMA_ID, headMode = HeadMode.VALUE, modelVersion = 1,
+            modelId = "old", schemaId = AimiUamFeatureSchemaV1.SCHEMA_ID, headMode = HeadMode.RESIDUAL, modelVersion = 1,
             formatVersion = 1, trainingRunId = "run-old", datasetFingerprint = Sha256.fingerprint("corpus-old".encodeToByteArray()),
             artifactSha256 = Sha256.fingerprint(bytes), artifactSizeBytes = bytes.size.toLong(),
-            blockMask = ValueModelInputPlan.STEPS_KEPT_GATE_PASSED_BIT, stepsMissingPermille = 40,
+            blockMask = 0, stepsMissingPermille = 0,
         )
         val empty = assertNotNull(ModelRegistry.empty(host))
         store.putRegistry(assertIs<RegistryOutcome.Applied>(RegistryMachine.addChallenger(empty, old, t0 - 3 * day)).registry)
@@ -570,10 +570,10 @@ class MlTrainingWorkerTest {
     }
 
     @Test
-    fun pending_rows_are_left_out_of_the_value_corpus() = runTest {
+    fun pending_rows_are_left_out_of_the_aimi_corpus() = runTest {
         // The last 5 rows are pending: the tick is stored, its result is not known yet.
         val all = rows(20).mapIndexed { i, row -> if (i < 15) row else row.copy(sample = row.sample.copy(resolvedAtMs = null)) }
-        val corpus = readValueCorpus(FakeSamples(all), NoRegimeEvents(), host, t0 - 30 * day, t0)
+        val corpus = readAimiResidualCorpus(FakeSamples(all), NoRegimeEvents(), host, t0 - 30 * day, t0)
 
         assertEquals(15, corpus.labelledRows)
     }
@@ -586,9 +586,9 @@ class MlTrainingWorkerTest {
         val samples = FakeSamples(aimi + other)
         val fromMs = t0 - 30 * day
 
-        val paged = readValueCorpus(samples, NoRegimeEvents(), host, fromMs, t0, pageRows = 4)
+        val paged = readAimiResidualCorpus(samples, NoRegimeEvents(), host, fromMs, t0, pageRows = 4)
         val pageReads = samples.pageReads
-        val whole = readValueCorpus(samples, NoRegimeEvents(), host, fromMs, t0, pageRows = 1_000)
+        val whole = readAimiResidualCorpus(samples, NoRegimeEvents(), host, fromMs, t0, pageRows = 1_000)
 
         assertEquals(7, pageReads)
         assertEquals(25, paged.labelledRows)
@@ -600,12 +600,18 @@ class MlTrainingWorkerTest {
             emptyList(),
             host,
         )
-        val atOnce = ValueCorpusBuilder.build(aimi.map { it.toValueCorpusSample(assertNotNull(regimes.regimeOf(it.rowId))) })
+        val atOnce = AimiResidualCorpusBuilder.build(
+            aimi.map { row -> assertNotNull(regimes.regimeOf(row.rowId)).let { row.toAimiResidualCorpusSample(it, regimes.isIncoherent(it)) } },
+        )
         assertEquals(
-            CorpusEncoder.encode(CorpusSchema.AIMI_UAM_V1, CorpusHeadMode.VALUE, host, 26, atOnce.rows).toList(),
+            CorpusEncoder.encode(CorpusSchema.AIMI_UAM_V1, CorpusHeadMode.RESIDUAL, host, 26, atOnce.rows).toList(),
             paged.bytes.toList(),
         )
         assertEquals(setOf(0, 2), atOnce.rows.map { it.regimeId }.toSet())
+        // Spec 7 D7-17: the rows before the host change are marked, the current rows are not.
+        assertTrue(atOnce.rows.filter { it.regimeId == 0 }.all { it.markers and CorpusMarker.REGIME_INCOHERENT != 0 })
+        assertTrue(atOnce.rows.filter { it.regimeId == 2 }.none { it.markers and CorpusMarker.REGIME_INCOHERENT != 0 })
+        assertTrue(paged.rowIncoherent.count { it } > 0)
     }
 
     @Test
@@ -615,7 +621,7 @@ class MlTrainingWorkerTest {
                 rows(10).reversed()
         }
 
-        assertFailsWith<IllegalStateException> { readValueCorpus(shuffled, NoRegimeEvents(), host, t0 - 30 * day, t0) }
+        assertFailsWith<IllegalStateException> { readAimiResidualCorpus(shuffled, NoRegimeEvents(), host, t0 - 30 * day, t0) }
     }
 
     @Test
@@ -663,6 +669,23 @@ class MlTrainingWorkerTest {
         assertTrue(split.trainRows < 1_500, outcome.detail)
         assertNotNull(split.readyAtMs)
         assertTrue(outcome.detail.contains("Left out: "), outcome.detail)
+        assertEquals(1, split.regimeCount, outcome.detail)
+    }
+
+    /**
+     * The corpus is written to the detail of every outcome of a run that read it, not only when the
+     * data was too little: the screen says what the training learned from, and how many profiles the
+     * window holds.
+     */
+    @Test
+    fun the_corpus_is_stored_whatever_the_result() = runTest {
+        val s = setup(rows = rows(2_100))
+        val outcome = ran(s.worker.runIfDue())
+
+        assertTrue(outcome.detail.contains(MlTrainingWorker.SPLIT_MARKER), outcome.detail)
+        val split = assertNotNull(MlTrainingWorker.parseSplit(outcome.detail), outcome.detail)
+        assertEquals(1, split.regimeCount)
+        assertTrue(split.currentRegimeRows > 0, outcome.detail)
     }
 
     @Test

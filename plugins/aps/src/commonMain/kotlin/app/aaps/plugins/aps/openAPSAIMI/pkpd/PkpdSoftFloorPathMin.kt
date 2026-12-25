@@ -37,6 +37,12 @@ data class PkpdSoftFloorTelemetry(
      */
     val unclippedPathMinMgdl: Double? = null,
     val numericFloorClippedSteps: Int = 0,
+    /** How many steps of the hybrid curve were clipped at the ceiling. 0 means the terminal is real. */
+    val numericCeilingClippedSteps: Int = 0,
+    /** What the hybrid curve reached before the ceiling, null when it never got there. */
+    val hybridTerminalUnclippedMgdl: Double? = null,
+    /** What the lowest curve reached before the floor, null when none reached it. Its twin. */
+    val floorReachedMgdl: Double? = null,
     val sensitivityUsedMgdlPerU: Double? = null,
 ) {
     fun toJsonObject(): JsonObject =
@@ -48,6 +54,13 @@ data class PkpdSoftFloorTelemetry(
             hybridTerminalMgdl?.let { put("hybrid_terminal_mgdl", it) }
             unclippedPathMinMgdl?.let { put("unclipped_path_min_mgdl", it) }
             put("numeric_floor_clipped_steps", numericFloorClippedSteps)
+            put("numeric_ceiling_clipped_steps", numericCeilingClippedSteps)
+            hybridTerminalUnclippedMgdl?.let { put("hybrid_terminal_unclipped_mgdl", it) }
+            floorReachedMgdl?.let { put("floor_reached_mgdl", it) }
+            // A glucose cannot be negative. When it is, the model has left its domain: the insulin
+            // term alone has taken the path further than any glucose can fall. The flag is here so
+            // a reader does not have to rediscover that rule from the number.
+            floorReachedMgdl?.let { put("model_out_of_domain", it < 0.0) }
             sensitivityUsedMgdlPerU?.let { put("sensitivity_used_mgdl_per_u", it) }
             rawPathMinMgdl?.let { raw ->
                 unclippedPathMinMgdl?.let { unclipped ->
@@ -129,6 +142,9 @@ object PkpdSoftFloorPathMin {
             reason = reason,
             unclippedPathMinMgdl = curves.insulinPathMinUnclippedMgdl,
             numericFloorClippedSteps = curves.numericFloorClippedSteps,
+            numericCeilingClippedSteps = curves.numericCeilingClippedSteps,
+            hybridTerminalUnclippedMgdl = curves.hybridTerminalUnclippedMgdl,
+            floorReachedMgdl = curves.floorReachedMgdl,
             sensitivityUsedMgdlPerU = curves.effectiveSensitivityUsedMgdlPerU,
         )
     }

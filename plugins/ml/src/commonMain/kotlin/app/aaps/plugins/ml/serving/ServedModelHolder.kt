@@ -103,8 +103,8 @@ sealed interface RegistryStatus {
 
 /**
  * Keeps the models of one host in memory (spec 7 section 3) and does every file and registry action
- * of its serving path, off the tick. Shared by the AIMI VALUE path ([app.aaps.plugins.ml.value.MlValueModelHolder]) and the
- * OpenAPS SMB RESIDUAL path (`MlResidualModelHolder`): each host has its own registry file, its own
+ * of its serving path, off the tick. Used by `MlResidualModelHolder`, one instance per host (AIMI
+ * and OpenAPS SMB, both RESIDUAL since spec 7 D7-18): each host has its own registry file, its own
  * private record ([ActiveModelBinding]) and its own instance. The shadow evidence writer is shared
  * ([writeShadowEvidence]); a subclass gives what its head mode stores ([EvidenceKind]) and checks
  * the facts of a model file ([factsProblem]).
@@ -161,6 +161,12 @@ abstract class ServedModelHolder(
     protected val now: () -> Long,
     protected val log: (String) -> Unit,
     protected val logError: (String) -> Unit,
+    /**
+     * Model ids to keep loaded although the registry no longer names them active or challenger: the
+     * model of a direct trial, which a new challenger supersedes without deleting its file (spec 7
+     * D7-19). Without this the trial would answer nothing and the screen would not say so.
+     */
+    private val keepLoadedIds: () -> Set<String> = { emptySet() },
 ) {
 
     /** Made on the worker at the first load: on Android the folder choice may touch the disk. */
@@ -747,7 +753,8 @@ abstract class ServedModelHolder(
         val registry = read.registry
         val previous = lock.withLock { current.models }
         val loaded = mutableMapOf<String, LoadedModel>()
-        for (entry in listOfNotNull(registry.active, registry.challenger)) {
+        val alsoLoad = runCatching { keepLoadedIds() }.getOrDefault(emptySet()).mapNotNull { registry.byId(it) }
+        for (entry in (listOfNotNull(registry.active, registry.challenger) + alsoLoad).distinctBy { it.modelId }) {
             if (entry.artifactDeletedAtMs != null || isStopped(entry)) continue
             val bytes = RegistryFiles.readVerified(store, entry)
             if (bytes == null) {

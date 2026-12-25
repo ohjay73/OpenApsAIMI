@@ -130,7 +130,9 @@ import app.aaps.plugins.aps.openAPSAIMI.recursive.DoseChannelResolution
 import app.aaps.plugins.aps.openAPSAIMI.recursive.HypoGuardMode
 import app.aaps.plugins.aps.openAPSAIMI.recursive.MealChannelHint
 import app.aaps.plugins.aps.openAPSAIMI.recursive.RbtExtendedSignals
+import app.aaps.plugins.aps.openAPSAIMI.recursive.RbtEpisodeMemory
 import app.aaps.plugins.aps.openAPSAIMI.recursive.RecursiveBeliefAuthorityGate
+import app.aaps.plugins.aps.openAPSAIMI.recursive.RecursiveBeliefMemory
 import app.aaps.plugins.aps.openAPSAIMI.recursive.RecursiveBeliefSnapshot
 import app.aaps.plugins.aps.openAPSAIMI.recursive.ReleaseAuthority
 import app.aaps.plugins.aps.openAPSAIMI.safety.InsulinStackingStance
@@ -185,6 +187,7 @@ import org.mockito.Mockito.mock
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
+import org.mockito.kotlin.eq
 import org.mockito.kotlin.whenever
 import java.io.File
 import org.mockito.stubbing.Answer
@@ -791,7 +794,7 @@ class ShellDecisionTraceTest {
     fun recursiveBeliefResolveWithAFlatScenarioRecordsTheReads() {
         val prefs = recordingPreferences(
             doubles = emptyMap(),
-            bools = mapOf(BooleanKey.OApsAIMIRecursiveBeliefShadow to true),
+            bools = emptyMap(),
         )
         setField(tick, "preferences", prefs)
         setField(tick, "bg", 180.0)
@@ -854,7 +857,7 @@ class ShellDecisionTraceTest {
                 DoubleKey.OApsAIMIMaxSMB to 2.0,
                 DoubleKey.OApsAIMIHighBGMaxSMB to 2.0,
             ),
-            bools = mapOf(BooleanKey.OApsAIMIRecursiveBeliefShadow to true),
+            bools = emptyMap(),
         )
         setField(tick, "preferences", prefs)
         setField(tick, "bg", 180.0)
@@ -1011,7 +1014,7 @@ class ShellDecisionTraceTest {
             privateData(
                 "TirWarmupSnapshot",
                 // 1440 = tir1DayReadings, a full day of 1-minute readings.
-                listOf(18.0, 72.0, 1440, 4.0, 70.0, 26.0, 3.0, 22.0, 5.0, 11.0, 30.0, 68.0, 6.0, 26.0, 14.0),
+                listOf(18.0, 72.0, 1440, 4.0, 70.0, 26.0, 3.0, 22.0, 5.0, 11.0, 30.0, 6.0, 14.0),
             ),
         )
         seedCache(
@@ -1302,6 +1305,7 @@ class ShellDecisionTraceTest {
         )
         setField(tick, "preferences", prefs)
         setField(tick, "adaptiveMult", 0.80)
+        setField(tick, "gestationTargetCeilingMgdl", 100.0)
         val engine = mock(BasalDecisionEngine::class.java, Answer { inv: InvocationOnMock ->
             if (inv.method.name == "smoothBasalRate") inv.arguments[2] else null
         })
@@ -1320,6 +1324,51 @@ class ShellDecisionTraceTest {
         assertEquals(30f, getField(tick, "variableSensitivity") as Float, 0.001f)
         assertEquals(expectedLimit, getField(tick, "aimilimit") as Float, 0f)
         assertEquals(BASAL_TDD_PAI_TRACE, trace)
+    }
+
+    /** Lows come first: more than 5 % under 65 mg/dL over 3 days cuts the pregnancy basal, whatever the highs. */
+    @Test
+    fun pregnancyBasalIsCutWhenLowsAreFrequentEvenWithHighs() {
+        val prefs = recordingPreferences(
+            doubles = mapOf(
+                DoubleKey.OApsAIMIweight to 70.0,
+                DoubleKey.OApsAIMICHO to 15.0,
+            ),
+            bools = mapOf(BooleanKey.OApsAIMIpregnancy to true),
+        )
+        setField(tick, "preferences", prefs)
+        setField(tick, "adaptiveMult", 0.80)
+        setField(tick, "gestationTargetCeilingMgdl", 100.0)
+        val engine = mock(BasalDecisionEngine::class.java, Answer { inv: InvocationOnMock ->
+            if (inv.method.name == "smoothBasalRate") inv.arguments[2] else null
+        })
+        setField(tick, "basalDecisionEngine", engine)
+        val glucose = GlucoseStatusAIMI(glucose = 160.0, delta = 4.0, shortAvgDelta = 1.0, date = now)
+        // 10 % lows and 6 % of the last hour above 100: before, x2.0; now x0.85. 0.5 x 0.85, then +20 % acceleration.
+        invokeBasalPai(glucose = glucose, profile = profileStub(), tirbasal3B = 10.0)
+        assertEquals((0.5 * 0.85 * 1.2).toFloat(), getField(tick, "basalaimi") as Float, 1e-6f)
+    }
+
+    /** The switch alone does nothing: without a valid, applied due date the TDD basal is not scaled. */
+    @Test
+    fun pregnancySwitchWithoutAppliedDueDateDoesNotScaleTheBasal() {
+        val prefs = recordingPreferences(
+            doubles = mapOf(
+                DoubleKey.OApsAIMIweight to 70.0,
+                DoubleKey.OApsAIMICHO to 15.0,
+            ),
+            bools = mapOf(BooleanKey.OApsAIMIpregnancy to true),
+        )
+        setField(tick, "preferences", prefs)
+        setField(tick, "adaptiveMult", 0.80)
+        setField(tick, "gestationTargetCeilingMgdl", null)
+        val engine = mock(BasalDecisionEngine::class.java, Answer { inv: InvocationOnMock ->
+            if (inv.method.name == "smoothBasalRate") inv.arguments[2] else null
+        })
+        setField(tick, "basalDecisionEngine", engine)
+        val glucose = GlucoseStatusAIMI(glucose = 160.0, delta = 4.0, shortAvgDelta = 1.0, date = now)
+        invokeBasalPai(glucose = glucose, profile = profileStub())
+        assertEquals((0.5 * 1.2).toFloat(), getField(tick, "basalaimi") as Float, 1e-6f)
     }
 
     @Test
@@ -1535,7 +1584,7 @@ class ShellDecisionTraceTest {
             threshold = prep.javaClass.getDeclaredField("threshold").apply { isAccessible = true }.get(prep) as Double
             invokeSafetyHalt(profile, ctx, rT, glucose, scenario)
         }.replace(Regex("ts=\\d+"), "ts=<clock>")
-        assertEquals(43.78040816326531, best, 1e-6)
+        assertEquals(43.748108108108106, best, 1e-6)
         assertEquals(39.0, floorT, 1e-9)
         assertEquals(70.0, threshold, 1e-9)
         assertEquals(LOW_PREDICTION_TBR_TRACE, trace)
@@ -2060,7 +2109,6 @@ class ShellDecisionTraceTest {
         val prefs = recordingPreferences(
             doubles = mapOf(DoubleKey.OApsAIMIHighBg to 140.0),
             bools = mapOf(
-                BooleanKey.OApsAIMIRecursiveBeliefShadow to true,
                 BooleanKey.OApsAIMIautoDriveActive to true,
                 BooleanKey.OApsAIMIHyperTrajectoryRelease to true,
             ),
@@ -2712,7 +2760,7 @@ class ShellDecisionTraceTest {
         whenever(tpo.consumePrefsChangedThisTick()).thenReturn(true)
         whenever(
             tpo.onPatientStateReady(
-                any(), any(), any(), anyOrNull(), any(), any(), any(), any(), any(), any(),
+                any(), any(), any(), anyOrNull(), any(), any(), any(), any(), any(), any(), eq(false),
             ),
         ).thenReturn(true)
         setField(tick, "tpoOrchestrator", tpo)
@@ -3600,6 +3648,9 @@ class ShellDecisionTraceTest {
 
     private fun resetCrossTickHysteresis() {
         resetTraceSingletons()
+        // The RBT tree now runs on every tick, so its memory must not leak from the test before.
+        RecursiveBeliefMemory.clearForTests()
+        RbtEpisodeMemory.clearForTests()
     }
 
     @Test
@@ -3665,6 +3716,10 @@ class ShellDecisionTraceTest {
         autosensRatio: Double? = null,
         lastBolusAgoMin: Int? = null,
         glucoseDateMs: Long = now,
+        /** Insulin on board of the tick. The default is the value every earlier scenario used. */
+        iobU: Float = 1.0f,
+        /** When set, the four daily-dose rates of the tick are held at this value, in U per hour. */
+        tddPerHourU: Float? = null,
     ): SignalSlice {
         val carbTime = System.currentTimeMillis().toDouble()
         val prefs = recordingPreferences(
@@ -3754,8 +3809,14 @@ class ShellDecisionTraceTest {
         setField(tick, "shortAvgDelta", shortAvg.toFloat())
         setField(tick, "longAvgDelta", longAvg.toFloat())
         setField(tick, "targetBg", 100.0f)
-        setField(tick, "iob", 1.0f)
+        setField(tick, "iob", iobU)
         setField(tick, "maxIob", 10.0)
+        tddPerHourU?.let { rate ->
+            setField(tick, "tdd7DaysPerHour", rate)
+            setField(tick, "tdd2DaysPerHour", rate)
+            setField(tick, "tddPerHour", rate)
+            setField(tick, "tdd24HrsPerHour", rate)
+        }
         val profile = copyingProfile()
         whenever(profile.carb_ratio).thenReturn(10.0)
         var returned: RT? = null
@@ -3772,6 +3833,7 @@ class ShellDecisionTraceTest {
                         autosensRatio = autosensRatio,
                         lastBolusAgoMin = lastBolusAgoMin,
                         dateMs = glucoseDateMs,
+                        iobU = iobU.toDouble(),
                     ),
                 ),
             ) as RT
@@ -4063,9 +4125,9 @@ class ShellDecisionTraceTest {
         )!!
     }
 
-    private fun invokeBasalPai(glucose: GlucoseStatusAIMI, profile: OapsProfileAimi) {
+    private fun invokeBasalPai(glucose: GlucoseStatusAIMI, profile: OapsProfileAimi, tirbasal3B: Double = 2.0) {
         val method = tick.javaClass.declaredMethods.first {
-            it.name == "runBasalAimiTddCarbLimitsTirEarlyBasalAndPaiIsf" && it.parameterCount == 17
+            it.name == "runBasalAimiTddCarbLimitsTirEarlyBasalAndPaiIsf" && it.parameterCount == 15
         }
         method.isAccessible = true
         method.invoke(
@@ -4079,9 +4141,7 @@ class ShellDecisionTraceTest {
             35.0,
             50.0,
             false,
-            10.0,
-            50.0,
-            null,
+            tirbasal3B,
             6.0,
             null,
             60.0,
@@ -4677,6 +4737,8 @@ class ShellDecisionTraceTest {
         autosensRatio: Double? = null,
         lastBolusAgoMin: Int? = null,
         dateMs: Long = now,
+        /** Insulin on board the tick reads. The default is the value every earlier scenario used. */
+        iobU: Double = 1.0,
     ): AimiTickContext = AimiTickContext(
         glucoseStatus = GlucoseStatusAIMI(
             glucose = glucose,
@@ -4689,7 +4751,7 @@ class ShellDecisionTraceTest {
         iobDataArray = arrayOf(
             IobTotal(
                 time = now,
-                iob = 1.0,
+                iob = iobU,
                 lastBolusTime = lastBolusAgoMin?.let { now - it * 60_000L } ?: 0L,
             ),
         ),
@@ -4977,6 +5039,77 @@ class ShellDecisionTraceTest {
      * One scenario. A throw is kept as a trace with `port=capture-threw:<Type>`, so the frozen
      * block always has the same nine entries in the same order.
      */
+    /**
+     * One tick of the branch-parity set. Only the numbers that the two lines of the fork could
+     * read differently: glucose, its change, the insulin on board, the daily dose and the hour.
+     */
+    private class BranchParityTick(
+        val name: String,
+        val bgMgdl: Double,
+        val deltaMgdl: Double,
+        val iobU: Float,
+        val tddPerHourU: Float,
+        val localHour: Int,
+    )
+
+    /**
+     * The ticks of the night and of the morning rise that the fork must answer the same way.
+     *
+     * The daily dose is held on purpose: the shipped UAM model reads it, and it moves its answer
+     * far more than the glucose does. The insulin on board climbs through the set, because a stack
+     * that keeps growing is what the two lines have to agree about.
+     */
+    private val branchParityTicks = listOf(
+        BranchParityTick("night-flat-iob0", 110.0, 0.0, 0.0f, 2.1f, 3),
+        BranchParityTick("night-flat-iob4", 110.0, 0.0, 4.0f, 2.1f, 3),
+        BranchParityTick("night-flat-iob8", 110.0, 0.0, 8.0f, 2.1f, 3),
+        BranchParityTick("night-low-iob8", 90.0, -1.0, 8.0f, 2.1f, 3),
+        BranchParityTick("night-flat-highTdd", 110.0, 0.0, 6.0f, 3.0f, 3),
+        BranchParityTick("rise-morning-iob0", 130.0, 4.0, 0.0f, 2.1f, 7),
+        BranchParityTick("rise-morning-iob4", 150.0, 4.0, 4.0f, 2.1f, 7),
+        BranchParityTick("rise-morning-highTdd", 150.0, 5.0, 4.0f, 3.0f, 7),
+    )
+
+    private fun captureBranchParity(tick: BranchParityTick): ParityDoseTrace {
+        resetTraceSingletons()
+        val slice = signalSlice(
+            glucose = tick.bgMgdl,
+            delta = tick.deltaMgdl,
+            shortAvg = tick.deltaMgdl,
+            longAvg = tick.deltaMgdl,
+            carbs = 0.0,
+            maxBasal = 2.0,
+            localHour = tick.localHour,
+            armPump = true,
+            iobU = tick.iobU,
+            tddPerHourU = tick.tddPerHourU,
+        )
+        return parityFromTick(tick.name, slice.returned, tick.bgMgdl, tick.deltaMgdl, null, "present")
+    }
+
+    /**
+     * Writes the dose of each tick of [branchParityTicks], for a comparison between the two lines
+     * of the fork (`dev_OAPSAIMI` and the rust line).
+     *
+     * It asserts nothing. The same test is run on each line, and the two files are compared; a
+     * field that differs is a place where the two engines do not dose the same. It is kept apart
+     * from `parityHarnessCanonicalTracesMatchTheFrozenAndroidFixture` on purpose: that test holds a
+     * frozen block and must not grow, or every scenario added would have to be frozen again on both
+     * lines at once.
+     */
+    @Test
+    fun branchParityTracesAreWrittenForComparison() {
+        val block = branchParityTicks
+            .map { tick -> captureScenario(tick.name) { captureBranchParity(tick) } }
+            .joinToString("\n---\n") { trace -> trace.canonical() }
+        val out = File(System.getProperty("java.io.tmpdir"), "aimi-branch-parity.txt")
+        out.writeText(block)
+        println("BRANCH_PARITY_FILE ${out.absolutePath}")
+        println("BRANCH_PARITY_BEGIN")
+        println(block)
+        println("BRANCH_PARITY_END")
+    }
+
     private fun captureScenario(scenario: String, block: () -> ParityDoseTrace): ParityDoseTrace =
         try {
             block()
@@ -5233,7 +5366,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.ApsSmbMaxIob value=10.00
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.40
             READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.40
-            READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.40
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.40
             READ key=IntKey.OApsAIMINightGrowthAgeYears value=null
             READ key=BooleanKey.OApsAIMINightGrowthEnabled value=null
@@ -5276,7 +5408,6 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPkpdEndogenousReversion value=false
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMITDD7 value=0.00
             READ key=BooleanKey.OApsAIMIautoDriveActive value=true
             READ key=BooleanKey.OApsAIMIHyperTrajectoryRelease value=false
@@ -5306,7 +5437,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
@@ -5338,7 +5468,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.OApsAIMIHighBg value=0.00
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMIHighBg value=0.00
             READ key=BooleanKey.OApsAIMISensorConfidenceCgmFirst value=false
             READ key=BooleanKey.OApsAIMIEffortActivityProtection value=false
@@ -5360,17 +5489,53 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPredictionAuthorityShadow value=false
             READ key=BooleanKey.OApsAIMIMealConfirmedEarlyRelease value=false
             READ key=BooleanKey.OApsAIMIStraightLineTubeAdvisorEnabled value=false
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
             READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
             READ key=BooleanKey.OApsAIMIautoDriveActive value=true
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
+            READ key=BooleanKey.OApsAIMIHyperTrajectoryRelease value=false
+            READ key=BooleanKey.OApsAIMIHyperTrajectoryReleaseAggressive value=false
+            READ key=DoubleKey.OApsAIMIHyperEstablishedDevMgdl value=0.00
+            READ key=DoubleKey.OApsAIMIHyperDeepDevMgdl value=0.00
+            READ key=DoubleKey.OApsAIMIHighBg value=0.00
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
             READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
+            READ key=DoubleKey.OApsAIMIHighBg value=0.00
+            READ key=DoubleKey.OApsAIMIHyperEstablishedDevMgdl value=0.00
+            READ key=DoubleKey.OApsAIMIHyperDeepDevMgdl value=0.00
+            READ key=BooleanKey.OApsAIMIIobSurveillanceGuard value=false
+            READ key=DoubleKey.OApsAIMIT3cAnticipationStrength value=0.00
+            READ key=BooleanKey.OApsAIMIT3cBrittleMode value=false
+            READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
+            READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
+            READ key=IntKey.OApsAIMINightGrowthAgeYears value=null
+            READ key=BooleanKey.OApsAIMINightGrowthEnabled value=null
+            READ key=StringKey.OApsAIMINightGrowthStart value=
+            READ key=StringKey.OApsAIMINightGrowthEnd value=
+            READ key=DoubleKey.OApsAIMINightGrowthMaxIobExtra value=0.00
+            READ key=BooleanKey.OApsAIMIT3cBrittleMode value=false
+            READ key=BooleanKey.AimiEndometriosisEnable value=false
+            READ key=DoubleKey.OApsAIMISmbTailDamping value=0.00
+            READ key=StringKey.AimiTuningContextSelection value=
+            READ key=BooleanKey.OApsAIMIContextEnabled value=false
+            READ key=DoubleKey.OApsAIMIHighBg value=0.00
+            READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.40
+            READ key=DoubleKey.OApsAIMIMaxSMB value=0.40
+            READ key=BooleanKey.OApsAIMISensorConfidenceCgmFirst value=false
+            READ key=BooleanKey.OApsAIMIEffortActivityProtection value=false
+            READ key=BooleanKey.OApsAIMIT3cBrittleMode value=false
+            READ key=StringKey.AimiTuningContextSelection value=
+            READ key=DoubleKey.autodriveMaxBasal value=0.00
+            READ key=DoubleKey.OApsAIMIHighBg value=0.00
+            READ key=DoubleKey.OApsAIMIweight value=0.00
+            READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
+            READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
+            READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
+            READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
+            READ key=BooleanKey.OApsAIMIautoDriveActive value=true
             READ key=DoubleKey.OApsAIMIHighBg value=0.00
             READ key=BooleanKey.OApsAIMIhoneymoon value=false
             READ key=BooleanKey.OApsAIMIHyperDroppingExemptEnabled value=false
@@ -5420,7 +5585,7 @@ class ShellDecisionTraceTest {
             Debug: computePkpdPredictions called with delta=0.0
             PKPD_PRED_MOD: src=fallback sens=50.00 ins=1.00 carb=1.00 uam=1.00 hyb=0.96 decay=1.03 meal=0.00 nonMeal=0.00 suppress=false
             PKPD_SOFT_FLOOR: raw=180 soft=180 hybT=180 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            PKPD predictions → eventual=180 mg/dL from 49 steps uamT=180 pathMinRaw=180 pathMinClamp=180
+            PKPD predictions → eventual=180 mg/dL from 37 steps uamT=180 pathMinRaw=180 pathMinClamp=180
             MAX_IOB_STATIC: Pref=10.0 (Dynamic disabled by request)
             MAXSMB_STANDARD BG=180 -> 0.40U
             CORRECTION_AGGRESSION: tier=MODERATE mealFull=false postHypo=NONE bg=180.0 tgt=100.0 minBg75=200 d5=+0.0 combD=0.00 cob=0.0 uam=0.00 ra=0.40 allowHyper=false allowRocketBasal=false allowRocketHypo=false scaleCap=3.0 tag=moderate_rise
@@ -5441,7 +5606,7 @@ class ShellDecisionTraceTest {
             RISK_EARLY: compositeMin=173 hypoTh=106 predT=180 evT=173 pathRaw=n/a pathClamp=180
             RISK_SAFETY_EARLY: compositeMin=180 predT=180 evT=180 bestT=173 floorT=180 mealRise=false suppressed=true
             CORRECTION_AGGRESSION: tier=MODERATE mealFull=false postHypo=NONE bg=180.0 tgt=100.0 minBg75=200 d5=+0.0 combD=0.00 cob=0.0 uam=0.00 ra=0.40 allowHyper=false allowRocketBasal=false allowRocketHypo=false scaleCap=3.0 tag=moderate_rise
-            PRED_AUTHORITY: src=SCENARIO_CONSENSUS predT=180 evT=180 pkpd=180 best=173 mealSupp=true uplift=false scenario_consensus lead=-6.3 [pre_rbt]
+            PRED_AUTHORITY: src=SCENARIO_CONSENSUS predT=180 evT=180 pkpd=180 best=173 mealSupp=true uplift=false scenario_consensus lead=-6.2 [pre_rbt]
             DOSE_TERMINAL_SNAPSHOT: ev=180 minPred=180 src=PKPD_RAW auth=false clamp=false plateauLift=false curves=false [pre_rbt]
             🌅 PHYSIO_FUSE: phase=HYPER_INSTALLED SMB×1.000 react×1.000 basal×1.000 (hyperInstalled tier/dwell)
             TREE_DEPLOYED trunk=SENSOR_UNCERTAIN conf=0.90 risk=CRITICAL kinetics=TAIL tailHeavy
@@ -5451,8 +5616,19 @@ class ShellDecisionTraceTest {
             🧠 ATTN_MASK: auto=0.17 inflam=0.00 hormonal=0.00
             🧠 LATENT: meal=0.00 endo=0.00 siCirc=1.00 resist=0.12 sleep=0.00 sensor=0.11
             🧘 [AUTODRIVE V3] Command not safe — HTR may still lift SMB (null)
-            PRED_AUTHORITY: src=SCENARIO_CONSENSUS predT=180 evT=180 pkpd=180 best=173 mealSupp=true uplift=false scenario_consensus lead=-6.3 [pre_v3_rbt]
+            PRED_AUTHORITY: src=SCENARIO_CONSENSUS predT=180 evT=180 pkpd=180 best=173 mealSupp=true uplift=false scenario_consensus lead=-6.2 [pre_v3_rbt]
             DOSE_TERMINAL_SNAPSHOT: ev=180 minPred=180 src=PKPD_RAW auth=false clamp=false plateauLift=false curves=false [pre_v3_rbt]
+            😴 SLEEP_LIVE: wearable steps15=0 hr=72/rhr=60 conf=0.57 conf=0.57
+            TREE_DEPLOYED trunk=SENSOR_UNCERTAIN conf=0.90 risk=CRITICAL kinetics=TAIL tailHeavy
+            Tree: sensor uncertain | conf 90% | risk critical | sensor uncertain
+            MEAL_CERTAINTY level=NONE tree=NONE rise=WEAK terminals=OK effortVeto=false
+            Harmonia sim: blocked SENSOR_UNCERTAIN | sensor_uncertain,critical_risk
+            🧬 PATTERN: dominant=HYPER_INSTALLED conf=0.80 cap=none mealSupp=false hyperSupp=false | HYPER_INSTALLED@0.80,HYPER_INSTALLED@0.80
+            🫀 PATIENT_MODE: mode=ABSORPTION_UNCERTAIN conf=0.95 strat=PKPD_REASSESS mealBias=0.30 protect=0.86 reasons=CAUSAL_ABSORPTION_UNCERTAIN
+            ⚖️ LOAD_GOV FULL g=0.96 budget=4.0U iob=1.0U stack=0.10 rise=0.00 decel=0.00 [pref-off]
+            🌳 RBT: auth=NONE smb=0.00U tbr×1.00 paradoxes=0 τ*=60 LG=FULL g=0.96shadow bf=HARMONIA_BLOCK(HARD_SAFETY) hsmb=BLOCK(OFF_ASLEEP_LIVE)
+            🔌 RBT_WIRE: hypo=FULL meal=NORMAL auth=NONE chaos=0.09
+            🪜 RBT_GATE: req=NONE eff=NONE score=0.16 blend=0.00 reasons=PREF_OFF
             AD_EARLY_TBR_TRIGGER rate=0.0 duration=0 reason=DriftTerminator_Tap
             AD_SMALL_PREBOLUS_TRIGGER amount=0.3 reason=DriftTerminator
             📦 CACHE TDD24H=MISSING reason=tdd24h_not_ready
@@ -5469,7 +5645,7 @@ class ShellDecisionTraceTest {
             DECISION_FINAL[DRIFT_TERMINATOR]: smb=0.00U tbr=0.00U/h dur=0m bg=180 Δ=0.0 reason=phrasephrase🧹 Drift Terminator: Plateau detected (Δ0.0 Avg0.0 Dev999) -> ENGAGED | → Drift Terminator (Trigger +15.0): Micro-Tap 0.3U | phrase | 
             📦 CACHE TDD24H=MISSING reason=tdd24h_not_ready
             🧭 BASAL_GOV[FINAL]: action=KEEP conf=0.00 n=0 hypo=0.00 hypoG=0.00 hypoAdj=0.00 ant=0.00 wMean=1.00 high=0.00 mae=0.0 latch=false floorB=- floorA=- wBolus=0.18U wCob=0g reason=trace
-            TICK ts=<clock> bg=180 d=0.0 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=None autodriveState=ENGAGED pred=Y(sz=49 ev=180) safety=SafetyPass ref=NO maxIOB=10.00 maxSMB=0.40 smb=0.30->0.18->0.18 tbr=0.00 src=DriftTerminator
+            TICK ts=<clock> bg=180 d=0.0 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=None autodriveState=ENGAGED pred=Y(sz=37 ev=180) safety=SafetyPass ref=NO maxIOB=10.00 maxSMB=0.40 smb=0.30->0.18->0.18 tbr=0.00 src=DriftTerminator
             --
 
             🔮 SCENARIO: floor=180 best=173 Δ=-6
@@ -5517,7 +5693,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.ApsSmbMaxIob value=10.00
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.40
             READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.40
-            READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.40
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.40
             READ key=IntKey.OApsAIMINightGrowthAgeYears value=null
             READ key=BooleanKey.OApsAIMINightGrowthEnabled value=null
@@ -5560,7 +5735,6 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPkpdEndogenousReversion value=false
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMITDD7 value=0.00
             READ key=BooleanKey.OApsAIMIautoDriveActive value=true
             READ key=BooleanKey.OApsAIMIHyperTrajectoryRelease value=false
@@ -5590,7 +5764,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
@@ -5622,7 +5795,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.OApsAIMIHighBg value=0.00
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMIHighBg value=0.00
             READ key=BooleanKey.OApsAIMISensorConfidenceCgmFirst value=false
             READ key=BooleanKey.OApsAIMIEffortActivityProtection value=false
@@ -5644,17 +5816,53 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPredictionAuthorityShadow value=false
             READ key=BooleanKey.OApsAIMIMealConfirmedEarlyRelease value=false
             READ key=BooleanKey.OApsAIMIStraightLineTubeAdvisorEnabled value=false
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
             READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
             READ key=BooleanKey.OApsAIMIautoDriveActive value=true
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
+            READ key=BooleanKey.OApsAIMIHyperTrajectoryRelease value=false
+            READ key=BooleanKey.OApsAIMIHyperTrajectoryReleaseAggressive value=false
+            READ key=DoubleKey.OApsAIMIHyperEstablishedDevMgdl value=0.00
+            READ key=DoubleKey.OApsAIMIHyperDeepDevMgdl value=0.00
+            READ key=DoubleKey.OApsAIMIHighBg value=0.00
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
             READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
+            READ key=DoubleKey.OApsAIMIHighBg value=0.00
+            READ key=DoubleKey.OApsAIMIHyperEstablishedDevMgdl value=0.00
+            READ key=DoubleKey.OApsAIMIHyperDeepDevMgdl value=0.00
+            READ key=BooleanKey.OApsAIMIIobSurveillanceGuard value=false
+            READ key=DoubleKey.OApsAIMIT3cAnticipationStrength value=0.00
+            READ key=BooleanKey.OApsAIMIT3cBrittleMode value=false
+            READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
+            READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
+            READ key=IntKey.OApsAIMINightGrowthAgeYears value=null
+            READ key=BooleanKey.OApsAIMINightGrowthEnabled value=null
+            READ key=StringKey.OApsAIMINightGrowthStart value=
+            READ key=StringKey.OApsAIMINightGrowthEnd value=
+            READ key=DoubleKey.OApsAIMINightGrowthMaxIobExtra value=0.00
+            READ key=BooleanKey.OApsAIMIT3cBrittleMode value=false
+            READ key=BooleanKey.AimiEndometriosisEnable value=false
+            READ key=DoubleKey.OApsAIMISmbTailDamping value=0.00
+            READ key=StringKey.AimiTuningContextSelection value=
+            READ key=BooleanKey.OApsAIMIContextEnabled value=false
+            READ key=DoubleKey.OApsAIMIHighBg value=0.00
+            READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.40
+            READ key=DoubleKey.OApsAIMIMaxSMB value=0.40
+            READ key=BooleanKey.OApsAIMISensorConfidenceCgmFirst value=false
+            READ key=BooleanKey.OApsAIMIEffortActivityProtection value=false
+            READ key=BooleanKey.OApsAIMIT3cBrittleMode value=false
+            READ key=StringKey.AimiTuningContextSelection value=
+            READ key=DoubleKey.autodriveMaxBasal value=0.00
+            READ key=DoubleKey.OApsAIMIHighBg value=0.00
+            READ key=DoubleKey.OApsAIMIweight value=0.00
+            READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
+            READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
+            READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
+            READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
+            READ key=BooleanKey.OApsAIMIautoDriveActive value=true
             READ key=BooleanKey.OApsAIMIEnableStepsFromWatch value=false
             READ key=DoubleKey.OApsAIMICHO value=0.00
             READ key=BooleanKey.OApsAIMIpregnancy value=false
@@ -5667,11 +5875,11 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPredictionAuthorityShadow value=false
             READ key=BooleanKey.OApsAIMIMealConfirmedEarlyRelease value=false
             READ key=BooleanKey.OApsAIMIStraightLineTubeAdvisorEnabled value=false
+            READ key=BooleanKey.OApsAIMIIobSurveillanceGuard value=false
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMIHighBg value=0.00
             READ key=BooleanKey.OApsAIMIMealAdvisorTrigger value=false
             READ key=DoubleKey.ApsSmbMaxIob value=10.00
@@ -5725,7 +5933,6 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIDynamicBasalStackCap value=false
             READ key=BooleanKey.OApsAIMIBasalStackTerminalCap value=false
             READ key=DoubleKey.OApsAIMIHighBg value=0.00
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
@@ -5748,7 +5955,7 @@ class ShellDecisionTraceTest {
             Debug: computePkpdPredictions called with delta=0.0
             PKPD_PRED_MOD: src=fallback sens=50.00 ins=1.00 carb=1.00 uam=1.00 hyb=0.96 decay=1.03 meal=0.00 nonMeal=0.00 suppress=false
             PKPD_SOFT_FLOOR: raw=180 soft=180 hybT=180 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            PKPD predictions → eventual=180 mg/dL from 49 steps uamT=180 pathMinRaw=180 pathMinClamp=180
+            PKPD predictions → eventual=180 mg/dL from 37 steps uamT=180 pathMinRaw=180 pathMinClamp=180
             MAX_IOB_STATIC: Pref=10.0 (Dynamic disabled by request)
             MAXSMB_STANDARD BG=180 -> 0.40U
             CORRECTION_AGGRESSION: tier=MODERATE mealFull=false postHypo=NONE bg=180.0 tgt=100.0 minBg75=200 d5=+0.0 combD=0.00 cob=0.0 uam=0.00 ra=0.40 allowHyper=false allowRocketBasal=false allowRocketHypo=false scaleCap=3.0 tag=moderate_rise
@@ -5768,7 +5975,7 @@ class ShellDecisionTraceTest {
             RISK_EARLY: compositeMin=173 hypoTh=106 predT=180 evT=173 pathRaw=n/a pathClamp=180
             RISK_SAFETY_EARLY: compositeMin=180 predT=180 evT=180 bestT=173 floorT=180 mealRise=false suppressed=true
             CORRECTION_AGGRESSION: tier=MODERATE mealFull=false postHypo=NONE bg=180.0 tgt=100.0 minBg75=200 d5=+0.0 combD=0.00 cob=0.0 uam=0.00 ra=0.40 allowHyper=false allowRocketBasal=false allowRocketHypo=false scaleCap=3.0 tag=moderate_rise
-            PRED_AUTHORITY: src=SCENARIO_CONSENSUS predT=180 evT=180 pkpd=180 best=173 mealSupp=true uplift=false scenario_consensus lead=-6.3 [pre_rbt]
+            PRED_AUTHORITY: src=SCENARIO_CONSENSUS predT=180 evT=180 pkpd=180 best=173 mealSupp=true uplift=false scenario_consensus lead=-6.2 [pre_rbt]
             DOSE_TERMINAL_SNAPSHOT: ev=180 minPred=180 src=PKPD_RAW auth=false clamp=false plateauLift=false curves=false [pre_rbt]
             🌅 PHYSIO_FUSE: phase=HYPER_INSTALLED SMB×1.000 react×1.000 basal×1.000 (hyperInstalled tier/dwell)
             TREE_DEPLOYED trunk=SENSOR_UNCERTAIN conf=0.90 risk=CRITICAL kinetics=TAIL tailHeavy
@@ -5778,8 +5985,19 @@ class ShellDecisionTraceTest {
             🧠 ATTN_MASK: auto=0.17 inflam=0.00 hormonal=0.00
             🧠 LATENT: meal=0.00 endo=0.00 siCirc=1.00 resist=0.12 sleep=0.00 sensor=0.11
             🧘 [AUTODRIVE V3] Command not safe — HTR may still lift SMB (null)
-            PRED_AUTHORITY: src=SCENARIO_CONSENSUS predT=180 evT=180 pkpd=180 best=173 mealSupp=true uplift=false scenario_consensus lead=-6.3 [pre_v3_rbt]
+            PRED_AUTHORITY: src=SCENARIO_CONSENSUS predT=180 evT=180 pkpd=180 best=173 mealSupp=true uplift=false scenario_consensus lead=-6.2 [pre_v3_rbt]
             DOSE_TERMINAL_SNAPSHOT: ev=180 minPred=180 src=PKPD_RAW auth=false clamp=false plateauLift=false curves=false [pre_v3_rbt]
+            😴 SLEEP_LIVE: wearable steps15=0 hr=72/rhr=60 conf=0.65 conf=0.65
+            TREE_DEPLOYED trunk=SENSOR_UNCERTAIN conf=0.90 risk=CRITICAL kinetics=TAIL tailHeavy
+            Tree: sensor uncertain | conf 90% | risk critical | sensor uncertain
+            MEAL_CERTAINTY level=NONE tree=NONE rise=WEAK terminals=OK effortVeto=false
+            Harmonia sim: blocked SENSOR_UNCERTAIN | sensor_uncertain,critical_risk
+            🧬 PATTERN: dominant=HYPER_INSTALLED conf=0.80 cap=none mealSupp=false hyperSupp=false | HYPER_INSTALLED@0.80,HYPER_INSTALLED@0.80
+            🫀 PATIENT_MODE: mode=ABSORPTION_UNCERTAIN conf=0.95 strat=PKPD_REASSESS mealBias=0.30 protect=0.86 reasons=CAUSAL_ABSORPTION_UNCERTAIN
+            ⚖️ LOAD_GOV FULL g=0.96 budget=4.0U iob=1.0U stack=0.10 rise=0.00 decel=0.00 [pref-off]
+            🌳 RBT: auth=NONE smb=0.00U tbr×1.00 paradoxes=0 τ*=60 LG=FULL g=0.96shadow bf=HARMONIA_BLOCK(HARD_SAFETY) hsmb=BLOCK(OFF_NIGHT_ASLEEP)
+            🔌 RBT_WIRE: hypo=FULL meal=NORMAL auth=NONE chaos=0.09
+            🪜 RBT_GATE: req=NONE eff=NONE score=0.16 blend=0.00 reasons=PREF_OFF
             phrase
             phrase
             TDDis 0 -> Baseline Basal: 1.0U/h
@@ -5787,10 +6005,11 @@ class ShellDecisionTraceTest {
             Debug: computePkpdPredictions called with delta=0.0
             PKPD_PRED_MOD: src=fallback sens=50.00 ins=1.00 carb=0.97 uam=0.85 hyb=0.89 decay=0.98 meal=0.00 nonMeal=0.20 suppress=false
             PKPD_SOFT_FLOOR: raw=180 soft=180 hybT=180 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            PKPD predictions → eventual=180 mg/dL from 49 steps uamT=180 pathMinRaw=180 pathMinClamp=180
+            PKPD predictions → eventual=180 mg/dL from 37 steps uamT=180 pathMinRaw=180 pathMinClamp=180
             PRED_DIVERGENCE: bg=180 evPkpd=180 bestScn=174 Δ=-6 phase=HYPER_INSTALLED meal=NONE clampPkpd=false clampScn=false
-            PRED_AUTHORITY: src=SCENARIO_CONSENSUS predT=180 evT=180 pkpd=180 best=173 mealSupp=true uplift=false scenario_consensus lead=-6.3 [late_pkpd]
+            PRED_AUTHORITY: src=SCENARIO_CONSENSUS predT=180 evT=180 pkpd=180 best=173 mealSupp=true uplift=false scenario_consensus lead=-6.2 [late_pkpd]
             DOSE_TERMINAL_SNAPSHOT: ev=180 minPred=180 src=PKPD_RAW auth=false clamp=false plateauLift=false curves=false [late_pkpd]
+            🪜 RBT_GATE: req=NONE eff=NONE score=0.16 blend=0.00 reasons=PREF_OFF
             RISK_DECISION: compositeMin=180 hypoTh=110 predT=180 evT=180 pathRaw=180 pathClamp=180 mealSupp=1 iob=1.00→1.00(AAPS_DEFAULT) src=SCENARIO_CONSENSUS pkpd=180 best=174
             RISK_SAFETY_RECONCILE: earlyComposite=180 decisionComposite=180 Δ=0 earlyGate=SafetyPass pathFloorHit=0
             SMB Decision: BG=180, Delta=0.0, IOB=1.00, HasPred=true, HyperKicker=false, UAM=0.00, Proposed=0.00
@@ -5825,7 +6044,7 @@ class ShellDecisionTraceTest {
             │ ├─ Coherence:    0.50           │
             │ ├─ Energy:       +0.0           │
             └─────────────────────────────────┘
-            🌿 HARMONIA_PROD: not applied blocker=sensor_uncertain
+            🌿 HARMONIA_PROD: not applied blocker=hard_safety
             🌿 HARMONIA_HARMONIZER: block tbr×0.00 smb×0.00 critical_physio_risk
             📊 Learners applied to finalResult.reason: [Basal×0.00, React×0.00]
             📊 RT instrumentation: 2-3 debug lines added to reason
@@ -5892,7 +6111,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.ApsSmbMaxIob value=10.00
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.00
             READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.00
-            READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.00
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.00
             READ key=IntKey.OApsAIMINightGrowthAgeYears value=null
             READ key=BooleanKey.OApsAIMINightGrowthEnabled value=null
@@ -5935,7 +6153,6 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPkpdEndogenousReversion value=false
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=40.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMITDD7 value=0.00
             READ key=BooleanKey.OApsAIMIautoDriveActive value=false
             READ key=BooleanKey.OApsAIMIHyperTrajectoryReleaseAggressive value=false
@@ -5963,7 +6180,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=40.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=40.00
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=40.00
@@ -6000,7 +6216,7 @@ class ShellDecisionTraceTest {
             Debug: computePkpdPredictions called with delta=2.0
             PKPD_PRED_MOD: src=fallback sens=50.00 ins=1.00 carb=1.00 uam=1.00 hyb=0.96 decay=1.03 meal=0.00 nonMeal=0.00 suppress=false
             PKPD_SOFT_FLOOR: raw=160 soft=160 hybT=175 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            PKPD predictions → eventual=175 mg/dL from 49 steps uamT=176 pathMinRaw=160 pathMinClamp=160
+            PKPD predictions → eventual=175 mg/dL from 37 steps uamT=176 pathMinRaw=160 pathMinClamp=160
             MAX_IOB_STATIC: Pref=10.0 (Dynamic disabled by request)
             MAXSMB_SLOPE_HIGH BG=160 slope=999.00 Δ=1.0 -> maxSMBHB=0.00U (confirmed rise)
             CORRECTION_AGGRESSION: tier=FULL mealFull=true postHypo=NONE bg=160.0 tgt=100.0 minBg75=200 d5=+2.0 combD=1.00 cob=0.0 uam=0.00 ra=0.40 allowHyper=true allowRocketBasal=true allowRocketHypo=true scaleCap=10.0 tag=meal_or_hyper_full
@@ -6031,7 +6247,7 @@ class ShellDecisionTraceTest {
             DECISION_FINAL[MEAL_ADVISOR]: smb=0.00U tbr=0.00U/h dur=0m bg=160 Δ=2.0 reason=phrase📸 Meal Advisor: 40g -> 3.30U + TBR 2.0U/hphrase | 
             📦 CACHE TDD24H=MISSING reason=tdd24h_not_ready
             🧭 BASAL_GOV[FINAL]: action=KEEP conf=0.00 n=0 hypo=0.00 hypoG=0.00 hypoAdj=0.00 ant=0.00 wMean=1.00 high=0.00 mae=0.0 latch=false floorB=- floorA=- wBolus=3.30U wCob=0g reason=trace
-            TICK ts=<clock> bg=160 d=2.0 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=None autodriveState=IDLE pred=Y(sz=49 ev=175) safety=SafetyPass ref=YES maxIOB=10.00 maxSMB=0.00 smb=0.00->3.30->3.30 tbr=0.00 src=AIMI
+            TICK ts=<clock> bg=160 d=2.0 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=None autodriveState=IDLE pred=Y(sz=37 ev=175) safety=SafetyPass ref=YES maxIOB=10.00 maxSMB=0.00 smb=0.00->3.30->3.30 tbr=0.00 src=AIMI
             --
 
             🔮 SCENARIO: floor=160 best=195 Δ=35
@@ -6079,7 +6295,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.ApsSmbMaxIob value=10.00
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.00
             READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.00
-            READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.00
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.00
             READ key=IntKey.OApsAIMINightGrowthAgeYears value=null
             READ key=BooleanKey.OApsAIMINightGrowthEnabled value=null
@@ -6122,7 +6337,6 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPkpdEndogenousReversion value=false
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMITDD7 value=0.00
             READ key=BooleanKey.OApsAIMIautoDriveActive value=false
             READ key=BooleanKey.OApsAIMIHyperTrajectoryReleaseAggressive value=false
@@ -6150,7 +6364,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=<clock>
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
@@ -6183,8 +6396,8 @@ class ShellDecisionTraceTest {
             PKPD Debug: Config ENABLED is FALSE. Check OApsAIMIPkpdEnabled preference.
             Debug: computePkpdPredictions called with delta=-2.0
             PKPD_PRED_MOD: src=fallback sens=50.00 ins=1.00 carb=1.00 uam=1.00 hyb=0.96 decay=1.03 meal=0.00 nonMeal=0.00 suppress=false
-            PKPD_SOFT_FLOOR: raw=63 soft=63 hybT=64 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            PKPD predictions → eventual=65 mg/dL from 49 steps uamT=64 pathMinRaw=65 pathMinClamp=64
+            PKPD_SOFT_FLOOR: raw=64 soft=64 hybT=64 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
+            PKPD predictions → eventual=65 mg/dL from 37 steps uamT=64 pathMinRaw=65 pathMinClamp=64
             MAX_IOB_STATIC: Pref=10.0 (Dynamic disabled by request)
             MAXSMB_STANDARD BG=80 -> 0.00U
             CORRECTION_AGGRESSION: tier=MODERATE mealFull=false postHypo=NONE bg=80.0 tgt=100.0 minBg75=200 d5=-2.0 combD=-1.00 cob=0.0 uam=0.00 ra=0.40 allowHyper=false allowRocketBasal=false allowRocketHypo=false scaleCap=3.0 tag=moderate_rise
@@ -6208,7 +6421,7 @@ class ShellDecisionTraceTest {
             DECISION_FINAL[HARD_BRAKE]: smb=0.00U tbr=0.00U/h dur=0m bg=80 Δ=-2.0 reason=phrase🛑 Hard Brake: Falling Fast & Decelerating -> Zero Basal | 
             📦 CACHE TDD24H=MISSING reason=tdd24h_not_ready
             🧭 BASAL_GOV[FINAL]: action=KEEP conf=0.00 n=0 hypo=0.00 hypoG=0.00 hypoAdj=0.00 ant=0.00 wMean=1.00 high=0.00 mae=0.0 latch=false floorB=- floorA=- wBolus=0.00U wCob=0g reason=trace
-            TICK ts=<clock> bg=80 d=-2.0 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=None autodriveState=IDLE pred=Y(sz=49 ev=65) safety=HardBrake ref=YES maxIOB=10.00 maxSMB=0.00 smb=0.00->0.00->0.00 tbr=0.00 src=AIMI
+            TICK ts=<clock> bg=80 d=-2.0 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=None autodriveState=IDLE pred=Y(sz=37 ev=65) safety=HardBrake ref=YES maxIOB=10.00 maxSMB=0.00 smb=0.00->0.00->0.00 tbr=0.00 src=AIMI
             --
 
             🔮 SCENARIO: floor=80 best=71 Δ=-8
@@ -6256,7 +6469,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.ApsSmbMaxIob value=0.00
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.00
             READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.00
-            READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.00
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.00
             READ key=IntKey.OApsAIMINightGrowthAgeYears value=null
             READ key=BooleanKey.OApsAIMINightGrowthEnabled value=null
@@ -6288,7 +6500,7 @@ class ShellDecisionTraceTest {
             Debug: computePkpdPredictions called with delta=0.0
             PKPD_PRED_MOD: src=fallback sens=50.00 ins=1.00 carb=1.00 uam=1.00 hyb=0.96 decay=1.03 meal=0.00 nonMeal=0.00 suppress=false
             PKPD_SOFT_FLOOR: raw=100 soft=100 hybT=100 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            PKPD predictions → eventual=100 mg/dL from 49 steps uamT=100 pathMinRaw=100 pathMinClamp=100
+            PKPD predictions → eventual=100 mg/dL from 37 steps uamT=100 pathMinRaw=100 pathMinClamp=100
             MAX_IOB_STATIC: Pref=0.0 (Dynamic disabled by request)
             MAXSMB_STANDARD BG=100 -> 0.00U
             🏃 EXERCISE_LOCKOUT[therapy]: SMB off (sportTime=true aimiActivity=false) | basale autorisée seulement si BG>220 (T3c PI ou flux standard)
@@ -6296,7 +6508,7 @@ class ShellDecisionTraceTest {
             DECISION_FINAL[EXERCISE_LOCKOUT]: smb=0.00U tbr=0.00U/h dur=0m bg=100 Δ=0.0 reason=phrase🏃 Sport / contexte AIMI activité : basale & SMB arrêtés (BG≤220). | 
             📦 CACHE TDD24H=MISSING reason=tdd24h_missing
             🧭 BASAL_GOV[FINAL]: action=KEEP conf=0.00 n=0 hypo=0.00 hypoG=0.00 hypoAdj=0.00 ant=0.00 wMean=1.00 high=0.00 mae=0.0 latch=false floorB=- floorA=- wBolus=0.00U wCob=0g reason=trace
-            TICK ts=<clock> bg=100 d=0.0 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=None autodriveState=IDLE pred=Y(sz=49 ev=100) safety=NONE ref=NO maxIOB=0.00 maxSMB=0.00 smb=0.00->0.00->0.00 tbr=0.00 src=AIMI
+            TICK ts=<clock> bg=100 d=0.0 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=None autodriveState=IDLE pred=Y(sz=37 ev=100) safety=NONE ref=NO maxIOB=0.00 maxSMB=0.00 smb=0.00->0.00->0.00 tbr=0.00 src=AIMI
             --
         """.trimIndent()
 
@@ -6342,7 +6554,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.ApsSmbMaxIob value=10.00
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.00
             READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.00
-            READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=0.00
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.00
             READ key=IntKey.OApsAIMINightGrowthAgeYears value=null
             READ key=BooleanKey.OApsAIMINightGrowthEnabled value=null
@@ -6366,20 +6577,17 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
             READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
             READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
@@ -6432,7 +6640,6 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIDynamicBasalStackCap value=false
             READ key=BooleanKey.OApsAIMIBasalStackTerminalCap value=false
             READ key=DoubleKey.OApsAIMIHighBg value=0.00
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
@@ -6455,7 +6662,7 @@ class ShellDecisionTraceTest {
             Debug: computePkpdPredictions called with delta=0.0
             PKPD_PRED_MOD: src=fallback sens=50.00 ins=1.00 carb=1.00 uam=1.00 hyb=0.96 decay=1.03 meal=0.00 nonMeal=0.00 suppress=false
             PKPD_SOFT_FLOOR: raw=180 soft=180 hybT=180 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            PKPD predictions → eventual=180 mg/dL from 49 steps uamT=180 pathMinRaw=180 pathMinClamp=180
+            PKPD predictions → eventual=180 mg/dL from 37 steps uamT=180 pathMinRaw=180 pathMinClamp=180
             MAX_IOB_STATIC: Pref=10.0 (Dynamic disabled by request)
             MAXSMB_SLOPE_HIGH BG=180 slope=999.00 Δ=2.0 -> maxSMBHB=0.00U (confirmed rise)
             CORRECTION_AGGRESSION: tier=FULL mealFull=true postHypo=NONE bg=180.0 tgt=100.0 minBg75=200 d5=+0.0 combD=2.00 cob=0.0 uam=0.00 ra=0.40 allowHyper=true allowRocketBasal=true allowRocketHypo=true scaleCap=10.0 tag=meal_or_hyper_full
@@ -6466,7 +6673,7 @@ class ShellDecisionTraceTest {
             Harmonia sim: blocked SENSOR_UNCERTAIN | sensor_uncertain,critical_risk
             👻 [T3c_SHADOW] DataLake tick fired for V3 ML continuity.
             PKPD_SOFT_FLOOR: raw=180 soft=180 hybT=180 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            PRED_SET size=49 eventual=180 min=180 uamT=180 source=AdvancedCurves
+            PRED_SET size=37 eventual=180 min=180 uamT=180 source=AdvancedCurves
             Prédiction avancée avec ISF final de 12.5 (Avancé)
             🌀 Trajectory: ⏸ Disabled
             🛡️ T3c predict+traj: min=180 ev=180 LGS=70 traj=— E=—
@@ -6476,7 +6683,7 @@ class ShellDecisionTraceTest {
             --
 
             🔮 PREDICT INIT: BG=180.0 Delta=0.0 Sens=12.5 IOB=1.0
-            🔮 PREDICT GRAPH: IOB=49 COB=49 UAM=49
+            🔮 PREDICT GRAPH: IOB=37 COB=37 UAM=37
             minGuardBG 180 IOBpredBG 180 UAMterm=180
             Failed to save AIMI Decision JSON: lateinit property appendCap has not been initialized
         """.trimIndent()
@@ -6597,7 +6804,7 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPkpdStackAwareGuardB value=false
             READ key=BooleanKey.OApsAIMIPkpdEndogenousReversion value=false
             LOG PKPD_SOFT_FLOOR: raw=150 soft=150 hybT=198 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            LOG PRED_SET size=49 eventual=198 min=150 uamT=163 source=AdvancedCurves
+            LOG PRED_SET size=37 eventual=198 min=150 uamT=163 source=AdvancedCurves
             LOG Prédiction avancée avec ISF final de 40.0 (Avancé)
         """.trimIndent()
 
@@ -6614,7 +6821,7 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPkpdStackAwareGuardB value=false
             READ key=BooleanKey.OApsAIMIPkpdEndogenousReversion value=false
             LOG PKPD_SOFT_FLOOR: raw=150 soft=150 hybT=169 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            LOG PRED_SET size=49 eventual=170 min=150 uamT=170 source=AdvancedCurves
+            LOG PRED_SET size=37 eventual=170 min=150 uamT=170 source=AdvancedCurves
             LOG Prédiction avancée avec ISF final de 40.0 (Avancé)
         """.trimIndent()
 
@@ -6627,7 +6834,7 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPkpdStackAwareGuardB value=false
             READ key=BooleanKey.OApsAIMIPkpdEndogenousReversion value=false
             LOG PKPD_SOFT_FLOOR: raw=146 soft=146 hybT=321 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            LOG PRED_SET size=49 eventual=322 min=180 uamT=147 source=AdvancedCurves
+            LOG PRED_SET size=37 eventual=322 min=180 uamT=147 source=AdvancedCurves
             LOG Prédiction avancée avec ISF final de 50.0 (Avancé)
         """.trimIndent()
 
@@ -6730,26 +6937,22 @@ class ShellDecisionTraceTest {
 
         private val T3C_BASAL_FIRST_TRACE = """
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=true
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
             READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
             READ key=BooleanKey.OApsAIMIBasalChannelSafetyGuards value=false
             READ key=BooleanKey.OApsAIMIEffectiveIobReleaseEnabled value=false
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMIHighBg value=0.00
             READ key=BooleanKey.OApsAIMIPredictionAuthorityEnabled value=false
             LOG 🌳 T3C_NATIVE: ready rate=1.30U/h demand=2.00U/h
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=true
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
             READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=true
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
@@ -6794,7 +6997,6 @@ class ShellDecisionTraceTest {
             LOG PKPD_SOFT_FLOOR: raw=39 soft=39 hybT=39 hitFloor=true applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=0.00
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMITDD7 value=0.00
             READ key=BooleanKey.OApsAIMIautoDriveActive value=false
             READ key=BooleanKey.OApsAIMIHyperTrajectoryReleaseAggressive value=false
@@ -6827,7 +7029,6 @@ class ShellDecisionTraceTest {
             LOG RISK_EARLY: compositeMin=39 hypoTh=70 predT=39 evT=43 pathRaw=n/a pathClamp=n/a
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=0.00
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=0.00
             LOG RISK_SAFETY_EARLY: compositeMin=39 predT=39 evT=39 bestT=43 floorT=39 mealRise=false suppressed=false
@@ -6840,20 +7041,17 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
             READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
             READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
             READ key=BooleanKey.OApsAIMIT3cBrittleMode value=true
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
@@ -6883,13 +7081,13 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPkpdHyperReversion value=false
             READ key=BooleanKey.OApsAIMIPkpdStackAwareGuardB value=false
             READ key=BooleanKey.OApsAIMIPkpdEndogenousReversion value=false
-            LOG PKPD_SOFT_FLOOR: raw=180 soft=180 hybT=229 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            LOG PRED_SET size=49 eventual=229 min=180 uamT=229 source=AdvancedCurves
+            LOG PKPD_SOFT_FLOOR: raw=180 soft=180 hybT=227 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
+            LOG PRED_SET size=37 eventual=228 min=180 uamT=228 source=AdvancedCurves
             LOG Prédiction avancée avec ISF final de 12.5 (Avancé)
             READ key=BooleanKey.OApsAIMITrajectoryGuardEnabled value=false
             LOG 🌀 Trajectory: ⏸ Disabled
             READ key=BooleanKey.OApsAIMIT3cCfrdMode value=false
-            LOG 🛡️ T3c predict+traj: min=180 ev=229 LGS=70 traj=— E=—
+            LOG 🛡️ T3c predict+traj: min=180 ev=228 LGS=70 traj=— E=—
             READ key=BooleanKey.OApsAIMIT3cAutodriveBasalAuthority value=false
             READ key=DoubleKey.OApsAIMIT3cActivationThreshold value=140.00
             READ key=DoubleKey.autodriveMaxBasal value=3.00
@@ -6917,7 +7115,6 @@ class ShellDecisionTraceTest {
         """.trimIndent()
 
         private val RBT_LIVE_TICK_TRACE = """
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=true
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
@@ -6929,7 +7126,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.OApsAIMIHyperDeepDevMgdl value=0.00
             READ key=DoubleKey.OApsAIMIHighBg value=140.00
             READ key=DoubleKey.OApsAIMIHighBg value=140.00
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=true
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
@@ -6973,7 +7169,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.OApsAIMIweight value=0.00
             LOG 🌳 RBT: auth=NONE smb=0.40U tbr×1.00 paradoxes=0 τ*=60 LG=FULL g=1.00shadow
             LOG 🚀 POST_HYPO_AGGRESSIVE_RISE_EXIT: bg=226 ≥ target+30 (130) Δ=20.0 > 15 → act normally
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=true
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
@@ -7024,7 +7219,7 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPkpdStackAwareGuardB value=false
             READ key=BooleanKey.OApsAIMIPkpdEndogenousReversion value=false
             LOG PKPD_SOFT_FLOOR: raw=180 soft=180 hybT=195 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            LOG PKPD predictions → eventual=195 mg/dL from 49 steps uamT=196 pathMinRaw=180 pathMinClamp=180
+            LOG PKPD predictions → eventual=195 mg/dL from 37 steps uamT=196 pathMinRaw=180 pathMinClamp=180
             LOG PRED_DIVERGENCE: bg=180 evPkpd=195 bestScn=- Δ=- phase=- meal=- clampPkpd=false clampScn=-
             READ key=BooleanKey.OApsAIMIPredictionAuthorityEnabled value=false
             READ key=BooleanKey.OApsAIMIPredictionAuthorityShadow value=false
@@ -7036,7 +7231,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=0.00
             READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=0.00
             READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-            READ key=AimiLongKey.LastPrebolusTime value=0
             LOG RISK_DECISION: compositeMin=180 hypoTh=110 predT=195 evT=195 pathRaw=180 pathClamp=180 iob=1.00→1.00(AAPS_DEFAULT) src=PKPD_ONLY pkpd=195
             LOG phrase
             LOG phrase
@@ -7045,7 +7239,6 @@ class ShellDecisionTraceTest {
         private val HARMONIA_RAMP_TRACE = """
             READ key=BooleanKey.OApsAIMIBasalChannelSafetyGuards value=false
             READ key=BooleanKey.OApsAIMIEffectiveIobReleaseEnabled value=false
-            READ key=AimiLongKey.LastPrebolusTime value=0
             READ key=DoubleKey.OApsAIMIHighBg value=0.00
             READ key=BooleanKey.OApsAIMIPredictionAuthorityEnabled value=false
             LOG 🌿 HARMONIA_PROD: ready action=BASAL_FIRST rate=1.30U/h requested=2.00U/h
@@ -7077,6 +7270,7 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.OApsAIMICHO value=15.00
             READ key=BooleanKey.OApsAIMIpregnancy value=true
             READ key=BooleanKey.OApsAIMIUnifiedReactivityEnabled value=false
+            LOG 🤰 GESTATION basalAimi x2.00 (last hour > 100 6.0%): 0.50->1.00U/h
             LOG Basal boosté (+20%) pour accélération BG.
             LOG PAI Logic: Base ISF=50.0
             LOG PAI: BG rising & IOB badly timed. AGGRESSIVE.
@@ -7139,8 +7333,8 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPkpdHyperReversion value=false
             READ key=BooleanKey.OApsAIMIPkpdStackAwareGuardB value=false
             READ key=BooleanKey.OApsAIMIPkpdEndogenousReversion value=false
-            LOG PKPD_SOFT_FLOOR: raw=160 soft=160 hybT=227 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            LOG PKPD predictions → eventual=228 mg/dL from 49 steps uamT=231 pathMinRaw=160 pathMinClamp=160
+            LOG PKPD_SOFT_FLOOR: raw=160 soft=160 hybT=222 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
+            LOG PKPD predictions → eventual=223 mg/dL from 37 steps uamT=225 pathMinRaw=160 pathMinClamp=160
             LOG 🏥 PHYSIO APPLIED: MaxSMB=1.08 MaxBasal=1.00
         """.trimIndent()
 
@@ -7152,7 +7346,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.ApsSmbMaxIob value=10.00
             LOG MAX_IOB_STATIC: Pref=10.0 (Dynamic disabled by request)
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.50
-            READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=1.20
             READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=1.20
             LOG MAXSMB_SLOPE_HIGH BG=180 slope=2.00 Δ=3.0 -> maxSMBHB=1.20U (confirmed rise)
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.50
@@ -7210,7 +7403,7 @@ class ShellDecisionTraceTest {
             READ key=BooleanKey.OApsAIMIPkpdStackAwareGuardB value=false
             READ key=BooleanKey.OApsAIMIPkpdEndogenousReversion value=false
             LOG PKPD_SOFT_FLOOR: raw=110 soft=110 hybT=110 hitFloor=false applied=false endo=false fallSuppressed=false reason=endo_reversion_disabled
-            LOG PKPD predictions → eventual=110 mg/dL from 49 steps uamT=110 pathMinRaw=110 pathMinClamp=110
+            LOG PKPD predictions → eventual=110 mg/dL from 37 steps uamT=110 pathMinRaw=110 pathMinClamp=110
         """.trimIndent()
 
         private val TICK_CLOCK_TRACE = """
@@ -7221,7 +7414,6 @@ class ShellDecisionTraceTest {
             READ key=DoubleKey.ApsSmbMaxIob value=10.00
             LOG MAX_IOB_STATIC: Pref=10.0 (Dynamic disabled by request)
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.50
-            READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=1.20
             READ key=DoubleKey.OApsAIMIHighBGMaxSMB value=1.20
             LOG MAXSMB_STANDARD BG=110 -> 0.50U
             READ key=DoubleKey.OApsAIMIMaxSMB value=0.50
@@ -7236,7 +7428,6 @@ class ShellDecisionTraceTest {
         private val MEAL_HYPER_FASTING_TRACE = "READ key=DoubleKey.meal_modes_MaxBasal value=0.00"
 
         private val RBT_ACTIVE_HTR_TRACE = """
-            READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=true
             READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
             READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
             READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
@@ -7280,7 +7471,6 @@ class ShellDecisionTraceTest {
         """.trimIndent()
 
         private val RBT_RESOLVE_TRACE = """
-READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=true
 READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
 READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
 READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
@@ -7433,7 +7623,6 @@ READ key=DoubleKey.OApsAIMIHighBg value=0.00
 READ key=DoubleKey.OApsAIMIHighBg value=0.00
 READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=0.00
 READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-READ key=AimiLongKey.LastPrebolusTime value=0
 READ key=DoubleKey.OApsAIMIHighBg value=0.00
 READ key=BooleanKey.OApsAIMISensorConfidenceCgmFirst value=false
 READ key=BooleanKey.OApsAIMIEffortActivityProtection value=false
@@ -7467,16 +7656,61 @@ READ key=BooleanKey.OApsAIMIMealConfirmedEarlyRelease value=false
 LOG PRED_AUTHORITY: src=PKPD_ONLY predT=54 evT=54 pkpd=54 best=- mealSupp=true uplift=false no_scenario_projection [pre_v3_rbt]
 LOG DOSE_TERMINAL_SNAPSHOT: ev=54 minPred=54 src=PKPD_RAW auth=false clamp=false plateauLift=false curves=false [pre_v3_rbt]
 READ key=BooleanKey.OApsAIMIStraightLineTubeAdvisorEnabled value=false
-READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
 READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
 READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
 READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
 READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
+READ key=BooleanKey.OApsAIMIautoDriveActive value=true
+READ key=BooleanKey.OApsAIMIHyperTrajectoryRelease value=false
+READ key=BooleanKey.OApsAIMIHyperTrajectoryReleaseAggressive value=false
+READ key=DoubleKey.OApsAIMIHyperEstablishedDevMgdl value=0.00
+READ key=DoubleKey.OApsAIMIHyperDeepDevMgdl value=0.00
+READ key=DoubleKey.OApsAIMIHighBg value=0.00
+READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
+READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
+READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
+READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
+READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
+READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
+READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
+READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
+LOG 🔌 RBT_WIRE: RBT inactive
+LOG 🪜 RBT_GATE: req=NONE eff=NONE score=0.21 blend=0.00 reasons=PREF_OFF
+READ key=DoubleKey.OApsAIMIHighBg value=0.00
+READ key=BooleanKey.OApsAIMIhoneymoon value=false
+READ key=BooleanKey.OApsAIMIHyperDroppingExemptEnabled value=false
+LOG SMB forced to 0 by critical safety: phrase
+LOG Safety Precautions reduced SMB: 0.8 -> 0.0 (BaseLimit=1.00)
+READ key=BooleanKey.OApsAIMIhoneymoon value=false
+READ key=BooleanKey.OApsAIMInight value=false
+READ key=IntKey.OApsAIMISnackinterval value=0
+READ key=IntKey.OApsAIMImealinterval value=0
+READ key=IntKey.OApsAIMIBFinterval value=0
+READ key=IntKey.OApsAIMILunchinterval value=0
+READ key=IntKey.OApsAIMIDinnerinterval value=0
+READ key=IntKey.OApsAIMISleepinterval value=0
+READ key=IntKey.OApsAIMIHCinterval value=0
+READ key=IntKey.OApsAIMIHighBGinterval value=0
+LOG LOW_BG_INTERVAL_BOOST bg=54 interval=5m
+LOG 📦 CACHE TDD24H=MISSING reason=tdd24h_not_ready
+READ key=BooleanKey.OApsAIMIRiseCeilingGuard value=false
+READ key=BooleanKey.OApsAIMIIobSurveillanceGuard value=false
+READ key=DoubleKey.OApsAIMIHighBg value=0.00
+LOG ⛔ RED_CARPET_DENIED: vital hypo safety zeroed SMB this tick — no restore (Proposed=0.80 Gated=0.00)
+LOG MEAL_DEBUG Need=0.00 MaxSMB=1.00 MaxSMBHB=0.50 Cap=1.00 MaxIOB=10.00 IOB=1.00 Space=9.00
+LOG GATE_REFRACTORY sinceLastBolus=999.0m window=7.5
+LOG GATE_MAXIOB allowed=10.00 current=1.00
+LOG GATE_MAXSMB cap=1.00 proposed=0.80
+LOG GATE_ABSORPTION activity=0.000 threshold=0.188 factor=1.00
+LOG GATE_PRED_MISSING fallback=ON
+LOG SMB_CAP: Proposed=0.8 Allowed=0.0 Reason=Autodrive V3: meal-rise
+LOG   -> Limits: MaxSMB=1.0 MaxIOB=10.0 IOB=1.0
+READ key=BooleanKey.OApsAIMIIobSurveillanceGuard value=false
 LOG 🚀 🚀 V3 ENGAGED [Meal-aware rise] (BG=54.0, Trend=0.4000000059604645, COB=0.0, UAM=0.0) intent=0.8 actual=0.0 tbr=2.4
-LOG DECISION_FINAL[AUTODRIVE_V3]: smb=0.00U tbr=0.00U/h dur=0m bg=54 Δ=0.4 reason=
+LOG DECISION_FINAL[AUTODRIVE_V3]: smb=0.00U tbr=0.00U/h dur=0m bg=54 Δ=0.4 reason=🛑 phrase → SMB=0 | Autodrive V3: meal-risephrase | 
 LOG 📦 CACHE TDD24H=MISSING reason=tdd24h_not_ready
 LOG 🧭 BASAL_GOV[FINAL]: action=KEEP conf=0.00 n=0 hypo=0.00 hypoG=0.00 hypoAdj=0.00 ant=0.00 wMean=1.00 high=0.00 mae=0.0 latch=false floorB=- floorA=- wBolus=0.00U wCob=?g reason=trace
-LOG TICK ts=<clock> bg=54 d=0.4 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=Meal autodriveState=ENGAGED pred=N(sz=0 ev=54) safety=NONE ref=NO maxIOB=10.00 maxSMB=2.00 smb=0.00->0.00->0.00 tbr=0.00 src=AIMI
+LOG TICK ts=<clock> bg=54 d=0.4 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=Meal autodriveState=ENGAGED pred=N(sz=0 ev=54) safety=NONE ref=NO maxIOB=10.00 maxSMB=2.00 smb=0.80->0.00->0.00 tbr=0.00 src=AutodriveV3
 """.trimIndent()
 
         private val GATE_CLOSED_TRACE = """
@@ -7501,7 +7735,6 @@ READ key=DoubleKey.OApsAIMIHighBg value=0.00
 READ key=DoubleKey.OApsAIMIHighBg value=0.00
 READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=0.00
 READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-READ key=AimiLongKey.LastPrebolusTime value=0
 READ key=DoubleKey.OApsAIMIHighBg value=0.00
 LOG 🍽️ MEAL_ABSORPTION: FIRST_WAVE B=0.68 pri=true waves=1 (FIRST_WAVE B=0.68 π=0.85 K=0.50 T=0.00 P=0.00)
 READ key=BooleanKey.OApsAIMISensorConfidenceCgmFirst value=false
@@ -7536,16 +7769,66 @@ READ key=BooleanKey.OApsAIMIMealConfirmedEarlyRelease value=false
 LOG PRED_AUTHORITY: src=PKPD_ONLY predT=160 evT=160 pkpd=160 best=- mealSupp=false uplift=false no_scenario_projection [pre_v3_rbt]
 LOG DOSE_TERMINAL_SNAPSHOT: ev=160 minPred=160 src=PKPD_RAW auth=false clamp=false plateauLift=false curves=false [pre_v3_rbt]
 READ key=BooleanKey.OApsAIMIStraightLineTubeAdvisorEnabled value=false
-READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
 READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
 READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
 READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
 READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
-LOG 🚀 🚀 V3 ENGAGED [Meal-aware rise] (BG=160.0, Trend=3.0, COB=0.0, UAM=0.0) intent=0.8 actual=0.0 tbr=2.4
-LOG DECISION_FINAL[AUTODRIVE_V3]: smb=0.00U tbr=0.00U/h dur=0m bg=160 Δ=3.0 reason=
+READ key=BooleanKey.OApsAIMIautoDriveActive value=true
+READ key=BooleanKey.OApsAIMIHyperTrajectoryRelease value=false
+READ key=BooleanKey.OApsAIMIHyperTrajectoryReleaseAggressive value=false
+READ key=DoubleKey.OApsAIMIHyperEstablishedDevMgdl value=0.00
+READ key=DoubleKey.OApsAIMIHyperDeepDevMgdl value=0.00
+READ key=DoubleKey.OApsAIMIHighBg value=0.00
+READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
+READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
+READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
+READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
+READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
+READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
+READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
+READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
+LOG 🔌 RBT_WIRE: RBT inactive
+LOG 🪜 RBT_GATE: req=NONE eff=NONE score=0.35 blend=0.00 reasons=PREF_OFF
+READ key=DoubleKey.OApsAIMIHighBg value=0.00
+LOG 🍽️ MEAL_PRIORITY_CONTEXT ON (BG=160 Δ=3.0 sΔ=2.0 COB=0.0 UAM=0.00 phase=FIRST_WAVE IOB=1.00/10.00 implicit=EXPLICIT_OR_COB,MEAL_DELIVERY_PRIORITY,PHASE_FIRST_WAVE,PATIENT_MODE_FAST_MEAL,UAM_MEAL_EVIDENCE,PATIENT_STATE_MEAL,HARMONIA_MEAL_VETO,RED_CARPET_ELIGIBLE)
+READ key=BooleanKey.OApsAIMIhoneymoon value=false
+READ key=BooleanKey.OApsAIMIHyperDroppingExemptEnabled value=false
+READ key=BooleanKey.OApsAIMIhoneymoon value=false
+READ key=BooleanKey.OApsAIMIMealAdvisorTrigger value=false
+READ key=BooleanKey.OApsAIMIPkpdPragmaticReliefEnabled value=false
+READ key=DoubleKey.OApsAIMIPkpdPragmaticReliefMinFactor value=0.00
+READ key=BooleanKey.OApsAIMIhoneymoon value=false
+READ key=BooleanKey.OApsAIMInight value=false
+READ key=IntKey.OApsAIMISnackinterval value=0
+READ key=IntKey.OApsAIMImealinterval value=0
+READ key=IntKey.OApsAIMIBFinterval value=0
+READ key=IntKey.OApsAIMILunchinterval value=0
+READ key=IntKey.OApsAIMIDinnerinterval value=0
+READ key=IntKey.OApsAIMISleepinterval value=0
+READ key=IntKey.OApsAIMIHCinterval value=0
+READ key=IntKey.OApsAIMIHighBGinterval value=0
 LOG 📦 CACHE TDD24H=MISSING reason=tdd24h_not_ready
-LOG 🧭 BASAL_GOV[FINAL]: action=KEEP conf=0.00 n=0 hypo=0.00 hypoG=0.00 hypoAdj=0.00 ant=0.00 wMean=1.00 high=0.00 mae=0.0 latch=false floorB=- floorA=- wBolus=0.00U wCob=?g reason=trace
-LOG TICK ts=<clock> bg=160 d=3.0 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=Meal autodriveState=ENGAGED pred=N(sz=0 ev=160) safety=NONE ref=NO maxIOB=10.00 maxSMB=2.00 smb=0.00->0.00->0.00 tbr=0.00 src=AIMI
+READ key=BooleanKey.OApsAIMIRiseCeilingGuard value=false
+READ key=BooleanKey.OApsAIMIIobSurveillanceGuard value=false
+READ key=DoubleKey.OApsAIMIHighBg value=0.00
+LOG PKPD_THROTTLE smbFactor=0.80 intervalAdd=1 preferTbr=true reason=Onset unconfirmed, rising BG → TBR priority [MEAL_PRIORITY_RELAX]
+LOG MEAL_DEBUG Need=0.64 MaxSMB=0.80 MaxSMBHB=0.50 Cap=0.80 MaxIOB=10.00 IOB=1.00 Space=9.00
+WRITE key=AimiLongKey.LastPrebolusTime value=1700000000000
+LOG GATE_REFRACTORY sinceLastBolus=999.0m window=5.0
+LOG GATE_MAXIOB allowed=10.00 current=1.00
+LOG GATE_MAXSMB cap=0.80 proposed=0.80
+LOG GATE_ABSORPTION activity=0.000 threshold=0.188 factor=1.00
+LOG GATE_PRED_MISSING fallback=ON
+LOG SMB_CAP: Proposed=0.8 Allowed=0.64000005 Reason=Autodrive V3: meal-rise
+LOG   -> Limits: MaxSMB=0.7999999999999998 MaxIOB=10.0 IOB=1.0
+LOG 🍽️ MEAL_PRIORITY_CHAIN proposed=0.80 baseLimit=0.80 safety=0.80 refr=0.80 throttle=0.64 tf=0.80 iAdd=+1 final=0.64
+READ key=BooleanKey.OApsAIMIIobSurveillanceGuard value=false
+LOG 🚀 🚀 V3 ENGAGED [Meal-aware rise] (BG=160.0, Trend=3.0, COB=0.0, UAM=0.0) intent=0.8 actual=0.64000004529953 tbr=2.4
+LOG DECISION_FINAL[AUTODRIVE_V3]: smb=0.00U tbr=0.00U/h dur=0m bg=160 Δ=3.0 reason=phrase | Autodrive V3: meal-risephrase |  | 🍽️ MEAL_PRIORITY_CHAIN proposed=0.80 baseLimit=0.80 safety=0.80 refr=0.80 throttle=0.64 tf=0.80 iAdd=+1 final=0.64
+LOG 📦 CACHE TDD24H=MISSING reason=tdd24h_not_ready
+LOG 🧭 BASAL_GOV[FINAL]: action=KEEP conf=0.00 n=0 hypo=0.00 hypoG=0.00 hypoAdj=0.00 ant=0.00 wMean=1.00 high=0.00 mae=0.0 latch=false floorB=- floorA=- wBolus=0.64U wCob=?g reason=trace
+LOG TICK ts=<clock> bg=160 d=3.0 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=Meal autodriveState=ENGAGED pred=N(sz=0 ev=160) safety=NONE ref=NO maxIOB=10.00 maxSMB=2.00 smb=0.80->0.64->0.64 tbr=0.00 src=AutodriveV3
+READ key=BooleanKey.OApsAIMIautoDriveAuthoritative value=false
 """.trimIndent()
 
         private val ACTIVITY_CEILING_TRACE = """
@@ -7562,7 +7845,6 @@ READ key=DoubleKey.OApsAIMIHighBg value=0.00
 READ key=DoubleKey.OApsAIMIHighBg value=0.00
 READ key=DoubleKey.OApsAIMILastEstimatedCarbTime value=0.00
 READ key=DoubleKey.OApsAIMILastEstimatedCarbs value=0.00
-READ key=AimiLongKey.LastPrebolusTime value=0
 READ key=DoubleKey.OApsAIMIHighBg value=0.00
 LOG 🍽️ MEAL_ABSORPTION: FIRST_WAVE B=0.68 pri=true waves=1 (FIRST_WAVE B=0.68 π=0.85 K=0.50 T=0.00 P=0.00)
 READ key=BooleanKey.OApsAIMISensorConfidenceCgmFirst value=false
@@ -7599,16 +7881,66 @@ READ key=BooleanKey.OApsAIMIMealConfirmedEarlyRelease value=false
 LOG PRED_AUTHORITY: src=PKPD_ONLY predT=160 evT=160 pkpd=160 best=- mealSupp=false uplift=false no_scenario_projection [pre_v3_rbt]
 LOG DOSE_TERMINAL_SNAPSHOT: ev=160 minPred=160 src=PKPD_RAW auth=false clamp=false plateauLift=false curves=false [pre_v3_rbt]
 READ key=BooleanKey.OApsAIMIStraightLineTubeAdvisorEnabled value=false
-READ key=BooleanKey.OApsAIMIRecursiveBeliefShadow value=false
 READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
 READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
 READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
 READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
-LOG 🚀 🚀 V3 ENGAGED [Meal-aware rise] (BG=160.0, Trend=3.0, COB=0.0, UAM=0.0) intent=0.8 actual=0.0 tbr=2.4
-LOG DECISION_FINAL[AUTODRIVE_V3]: smb=0.00U tbr=0.00U/h dur=0m bg=160 Δ=3.0 reason=
+READ key=BooleanKey.OApsAIMIautoDriveActive value=true
+READ key=BooleanKey.OApsAIMIHyperTrajectoryRelease value=false
+READ key=BooleanKey.OApsAIMIHyperTrajectoryReleaseAggressive value=false
+READ key=DoubleKey.OApsAIMIHyperEstablishedDevMgdl value=0.00
+READ key=DoubleKey.OApsAIMIHyperDeepDevMgdl value=0.00
+READ key=DoubleKey.OApsAIMIHighBg value=0.00
+READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
+READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
+READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
+READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
+READ key=BooleanKey.OApsAIMIRecursiveBeliefAuthority value=false
+READ key=BooleanKey.OApsAIMIRecursiveBeliefWavelet value=false
+READ key=BooleanKey.OApsAIMIMealHyperBypassEnabled value=false
+READ key=BooleanKey.OApsAIMITreeMealRiseFrontLoad value=false
+LOG 🔌 RBT_WIRE: RBT inactive
+LOG 🪜 RBT_GATE: req=NONE eff=NONE score=0.35 blend=0.00 reasons=PREF_OFF
+READ key=DoubleKey.OApsAIMIHighBg value=0.00
+LOG 🍽️ MEAL_PRIORITY_CONTEXT ON (BG=160 Δ=3.0 sΔ=2.0 COB=0.0 UAM=0.00 phase=FIRST_WAVE IOB=1.00/10.00 implicit=EXPLICIT_OR_COB,MEAL_DELIVERY_PRIORITY,PHASE_FIRST_WAVE,PATIENT_MODE_FAST_MEAL,UAM_MEAL_EVIDENCE,PATIENT_STATE_MEAL,HARMONIA_MEAL_VETO,RED_CARPET_ELIGIBLE)
+READ key=BooleanKey.OApsAIMIhoneymoon value=false
+READ key=BooleanKey.OApsAIMIHyperDroppingExemptEnabled value=false
+READ key=BooleanKey.OApsAIMIhoneymoon value=false
+READ key=BooleanKey.OApsAIMIMealAdvisorTrigger value=false
+READ key=BooleanKey.OApsAIMIPkpdPragmaticReliefEnabled value=false
+READ key=DoubleKey.OApsAIMIPkpdPragmaticReliefMinFactor value=0.00
+READ key=BooleanKey.OApsAIMIhoneymoon value=false
+READ key=BooleanKey.OApsAIMInight value=false
+READ key=IntKey.OApsAIMISnackinterval value=0
+READ key=IntKey.OApsAIMImealinterval value=0
+READ key=IntKey.OApsAIMIBFinterval value=0
+READ key=IntKey.OApsAIMILunchinterval value=0
+READ key=IntKey.OApsAIMIDinnerinterval value=0
+READ key=IntKey.OApsAIMISleepinterval value=0
+READ key=IntKey.OApsAIMIHCinterval value=0
+READ key=IntKey.OApsAIMIHighBGinterval value=0
 LOG 📦 CACHE TDD24H=MISSING reason=tdd24h_not_ready
-LOG 🧭 BASAL_GOV[FINAL]: action=KEEP conf=0.00 n=0 hypo=0.00 hypoG=0.00 hypoAdj=0.00 ant=0.00 wMean=1.00 high=0.00 mae=0.0 latch=false floorB=- floorA=- wBolus=0.00U wCob=?g reason=trace
-LOG TICK ts=<clock> bg=160 d=3.0 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=Meal autodriveState=ENGAGED pred=N(sz=0 ev=160) safety=NONE ref=NO maxIOB=10.00 maxSMB=2.00 smb=0.00->0.00->0.00 tbr=0.00 src=AIMI
+READ key=BooleanKey.OApsAIMIRiseCeilingGuard value=false
+READ key=BooleanKey.OApsAIMIIobSurveillanceGuard value=false
+READ key=DoubleKey.OApsAIMIHighBg value=0.00
+LOG PKPD_THROTTLE smbFactor=0.80 intervalAdd=1 preferTbr=true reason=Onset unconfirmed, rising BG → TBR priority [MEAL_PRIORITY_RELAX]
+LOG MEAL_DEBUG Need=0.64 MaxSMB=0.80 MaxSMBHB=0.50 Cap=0.80 MaxIOB=10.00 IOB=1.00 Space=9.00
+WRITE key=AimiLongKey.LastPrebolusTime value=1700000000000
+LOG GATE_REFRACTORY sinceLastBolus=999.0m window=5.0
+LOG GATE_MAXIOB allowed=10.00 current=1.00
+LOG GATE_MAXSMB cap=0.80 proposed=0.80
+LOG GATE_ABSORPTION activity=0.000 threshold=0.188 factor=1.00
+LOG GATE_PRED_MISSING fallback=ON
+LOG SMB_CAP: Proposed=0.8 Allowed=0.64000005 Reason=Autodrive V3: meal-rise
+LOG   -> Limits: MaxSMB=0.7999999999999998 MaxIOB=10.0 IOB=1.0
+LOG 🍽️ MEAL_PRIORITY_CHAIN proposed=0.80 baseLimit=0.80 safety=0.80 refr=0.80 throttle=0.64 tf=0.80 iAdd=+1 final=0.64
+READ key=BooleanKey.OApsAIMIIobSurveillanceGuard value=false
+LOG 🚀 🚀 V3 ENGAGED [Meal-aware rise] (BG=160.0, Trend=3.0, COB=0.0, UAM=0.0) intent=0.8 actual=0.64000004529953 tbr=2.4
+LOG DECISION_FINAL[AUTODRIVE_V3]: smb=0.00U tbr=0.00U/h dur=0m bg=160 Δ=3.0 reason=phrase | Autodrive V3: meal-risephrase |  | 🍽️ MEAL_PRIORITY_CHAIN proposed=0.80 baseLimit=0.80 safety=0.80 refr=0.80 throttle=0.64 tf=0.80 iAdd=+1 final=0.64
+LOG 📦 CACHE TDD24H=MISSING reason=tdd24h_not_ready
+LOG 🧭 BASAL_GOV[FINAL]: action=KEEP conf=0.00 n=0 hypo=0.00 hypoG=0.00 hypoAdj=0.00 ant=0.00 wMean=1.00 high=0.00 mae=0.0 latch=false floorB=- floorA=- wBolus=0.64U wCob=?g reason=trace
+LOG TICK ts=<clock> bg=160 d=3.0 iob=1.00 act=0.000 th=0.188 cob=0.0 mode=Meal autodriveState=ENGAGED pred=N(sz=0 ev=160) safety=NONE ref=NO maxIOB=10.00 maxSMB=2.00 smb=0.80->0.64->0.64 tbr=0.00 src=AutodriveV3
+READ key=BooleanKey.OApsAIMIautoDriveAuthoritative value=false
 """.trimIndent()
 
         private val UAM_TRACE = """

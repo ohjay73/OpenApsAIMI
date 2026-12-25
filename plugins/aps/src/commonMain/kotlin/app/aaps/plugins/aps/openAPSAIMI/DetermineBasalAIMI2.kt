@@ -58,6 +58,7 @@ import app.aaps.plugins.aps.openAPSAIMI.effects.AimiSingleFlightCache
 import app.aaps.plugins.aps.openAPSAIMI.effects.AimiSmbActionType
 import app.aaps.plugins.aps.openAPSAIMI.effects.LegacyMealTickState
 import app.aaps.plugins.aps.openAPSAIMI.effects.LegacyPrebolusMemory
+import app.aaps.plugins.aps.openAPSAIMI.effects.LegacyPrebolusStandDown
 import app.aaps.plugins.aps.openAPSAIMI.effects.applyLegacyMealModes as decideLegacyMealModes
 import app.aaps.plugins.aps.openAPSAIMI.effects.AimiNightGrowthConfig
 import app.aaps.plugins.aps.openAPSAIMI.effects.AimiPhysioTick
@@ -266,6 +267,7 @@ import app.aaps.plugins.aps.openAPSAIMI.effects.AimiPhysioLatentCalls
 import app.aaps.plugins.aps.openAPSAIMI.effects.AimiTubeAdvisorCalls
 import app.aaps.plugins.aps.openAPSAIMI.safety.HyperClampTubeBound
 import app.aaps.plugins.aps.openAPSAIMI.safety.TrajBridgeSurvival
+import app.aaps.plugins.aps.openAPSAIMI.safety.PostHypoThreshold
 import app.aaps.plugins.aps.openAPSAIMI.effects.AimiTubeDoseBaseline
 import app.aaps.plugins.aps.openAPSAIMI.effects.decideApplyTubeAdvisorFromDoseSnapshot
 import app.aaps.plugins.aps.openAPSAIMI.effects.AimiAdvancedPredictionCalls
@@ -355,6 +357,7 @@ import app.aaps.plugins.aps.openAPSAIMI.math.AimiTickPolicyMath
 import app.aaps.plugins.aps.openAPSAIMI.autodrive.models.AutoDriveState
 import app.aaps.plugins.aps.openAPSAIMI.carbs.CarbsAdvisor
 import app.aaps.plugins.aps.openAPSAIMI.ISF.HeartRateTrendIsf
+import app.aaps.plugins.aps.openAPSAIMI.ISF.IsfCascadeTrace
 import app.aaps.plugins.aps.openAPSAIMI.ISF.ObservedSensitivityMeter
 import app.aaps.plugins.aps.openAPSAIMI.ISF.SensitivityRatioEstimator
 import app.aaps.plugins.aps.openAPSAIMI.ISF.WorkingIsf
@@ -384,10 +387,12 @@ import app.aaps.plugins.aps.openAPSAIMI.advisor.auditor.AuditorProfileTickState
 import app.aaps.plugins.aps.openAPSAIMI.advisor.auditor.AuditorTickFact
 import app.aaps.plugins.aps.openAPSAIMI.advisor.auditor.AuditorTickRing
 import app.aaps.plugins.aps.openAPSAIMI.advisor.auditor.AuditorVerdict
+import app.aaps.plugins.aps.openAPSAIMI.advisor.gestation.GestationalAutopilot
 import app.aaps.plugins.aps.openAPSAIMI.advisor.auditor.TickSafety
 import app.aaps.plugins.aps.openAPSAIMI.smb.RiseCeilingGuard
 import app.aaps.plugins.aps.openAPSAIMI.smb.MaxSmbLadder
 import app.aaps.plugins.aps.openAPSAIMI.smb.SmbIntervalPolicy
+import app.aaps.plugins.aps.openAPSAIMI.smb.SmbMpcPiBlend
 import app.aaps.plugins.aps.openAPSAIMI.advisor.oref.OrefPredictionReasonSuffix
 import app.aaps.plugins.aps.openAPSAIMI.trajectory.TrajectoryAnalysis
 import app.aaps.plugins.aps.openAPSAIMI.trajectory.TrajectoryType
@@ -821,7 +826,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
     private val fabricPrivacy: FabricPrivacy,
     private val preferences: Preferences,
     private val pkPdLearnedState: PkPdLearnedState,
-    private val gestationalAutopilot: app.aaps.plugins.aps.openAPSAIMI.advisor.gestation.GestationalAutopilot,
+    private val gestationalAutopilot: GestationalAutopilot,
     private val auditorOrchestrator: AimiAuditor,
     private val behaviorProfileSource: AimiBehaviorProfileSource,
     private val uiInteraction: UiInteraction,
@@ -1008,6 +1013,21 @@ class DetermineBasalaimiSMB2 @Inject constructor(
         )
     }
 
+    /**
+     * Minutes since the newest manual (NORMAL) bolus, or null when there is none. Read once per tick.
+     *
+     * Only a bolus the person gave counts as meal intent in [MealSafetyContext.manualBolusAgeMin]. The loop's
+     * own SMBs used to count too: then every SMB switched off the predictive hypo check for 45 min
+     * ([PredictiveHypoEvaluator]), which let the next SMB through, and so on.
+     */
+    private fun manualBolusAgeMin(): Double? {
+        // A failed read counts as "no manual bolus": no meal intent, so the hypo check stays on.
+        val lastMs = work.lastManualBolusMs ?: runCatching {
+            runBlocking { persistenceLayer.getNewestBolusOfType(BS.Type.NORMAL)?.timestamp ?: 0L }
+        }.getOrDefault(0L).also { work.lastManualBolusMs = it }
+        return lastMs.takeIf { it > 0L }?.let { (dateUtil.now() - it) / 60000.0 }
+    }
+
     private fun latestSmbCached(): BS? {
         refreshLatestSmbAsync()
         return lastSmbCache.get()
@@ -1048,9 +1068,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                     lastHourTirLow100 = tirCalculator.averageTIR(tirCalculator.calculateHour(100.0, 140.0)).belowPct() ?: 0.0,
                     lastHourTirAbove170 = tirCalculator.averageTIR(tirCalculator.calculateHour(100.0, 170.0)).abovePct() ?: 0.0,
                     lastHourTirAbove120 = tirCalculator.averageTIR(tirCalculator.calculateHour(100.0, 120.0)).abovePct() ?: 0.0,
-                    tirBasal3InRange = tirBasal3.inRangePct(),
                     tirBasal3Below = tirBasal3.belowPct(),
-                    tirBasal3Above = tirBasal3.abovePct(),
                     tirBasalHourAbove = tirCalculator.averageTIR(tirCalculator.calculateHour(65.0, 100.0)).abovePct(),
                 )
             },
@@ -1119,9 +1137,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
         val lastHourTirLow100: Double = 0.0,
         val lastHourTirAbove170: Double = 0.0,
         val lastHourTirAbove120: Double = 0.0,
-        val tirBasal3InRange: Double? = null,
         val tirBasal3Below: Double? = null,
-        val tirBasal3Above: Double? = null,
         val tirBasalHourAbove: Double? = null,
     )
 
@@ -1393,6 +1409,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                     work.consoleLog.add("Loop pulse failed ($typeName): $message — pulse skipped")
                 }
                 override fun resetEarlyScratch(ctx: AimiTickContext) {
+                    isfCascade.reset(ctx.profile.sens)
                     work.exerciseInsulinLockoutActive = false
                     work.exerciseHyperBasalOverrideActive = false
                     work.aimiContextActivityActive = false
@@ -1407,6 +1424,11 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                     work.lastDecisionPredictionAuthority = null
                     lastIntelligenceSnapshot = null
                     work.lastPredictionAuthorityApplyResult = null
+                    // The meal modes run before the prediction stage of their own tick. Keep the
+                    // terminal of the tick before, so the prebolus has one prediction to look at.
+                    lastDoseTerminalSnapshot?.eventualMgdl?.takeIf { it.isFinite() }?.let { mgdl ->
+                        previousTickDoseTerminal = LegacyPrebolusStandDown.Previous(mgdl, lastDoseTerminalAtMs)
+                    }
                     lastDoseTerminalSnapshot = null
                     lastPkpdSoftFloorTelemetry = null
                     work.tubeDoseBaseline = null
@@ -1453,7 +1475,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
      * confirmed high-rise flag, thyroid module — same order and side effects as inline sequence.
      */
     private fun bootstrapPhysiologyAfterEarlyTick(ctx: AimiTickContext, tdd7Days: Double): Boolean {
-        applyGestationalAutopilot(ctx.profile)
+        applyGestationalAutopilot(ctx.profile, tdd7Days)
         work.duraISFminutes = ctx.glucoseStatus.duraISFminutes
         work.duraISFaverage = ctx.glucoseStatus.duraISFaverage
         val iobObj = ctx.iobDataArray.firstOrNull() ?: IobTotal(ctx.currentTime)
@@ -1812,7 +1834,10 @@ class DetermineBasalaimiSMB2 @Inject constructor(
             override fun pkpdRuntime() = cachedPkpdRuntime
             override fun setEventualBg(value: Double) { work.eventualBG = value }
             override fun setPredictedBg(value: Float) { predictedBg = value }
-            override fun setVariableSensitivity(value: Float) { variableSensitivity = value }
+            override fun setVariableSensitivity(value: Float) {
+                isfCascade.stage(IsfCascadeTrace.STAGE_T9)
+                variableSensitivity = value
+            }
             override fun maxSmb() = work.maxSMB
             override fun setMaxSmb(value: Double) { work.maxSMB = value }
             override fun maxSmbHb() = work.maxSMBHB
@@ -2003,6 +2028,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
         combinedDelta = combinedDelta,
         preferences = preferences,
         consoleLog = work.consoleLog,
+        gestationCapFactor = work.gestationCapFactor,
         state = object : AimiTickClockState {
             override fun nowMs() = now
             override fun setNow(ms: Long) { now = ms }
@@ -2084,9 +2110,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                 lastHourTirLow100 = snapshot.lastHourTirLow100,
                 lastHourTirAbove170 = snapshot.lastHourTirAbove170,
                 lastHourTirAbove120 = snapshot.lastHourTirAbove120,
-                tirBasal3InRange = snapshot.tirBasal3InRange,
                 tirBasal3Below = snapshot.tirBasal3Below,
-                tirBasal3Above = snapshot.tirBasal3Above,
                 tirBasalHourAbove = snapshot.tirBasalHourAbove,
             )
         },
@@ -2850,6 +2874,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
             override fun cob() = work.cob.toDouble()
             override fun minBgLookback() = minBgInLastMinutes(AUTODRIVE_POST_HYPO_MIN_BG_LOOKBACK_MINUTES)
             override fun declaredMealEpisode() = declaredMealWindowActive()
+            override fun pregnancyApplied() = work.pregnancyApplied
             override fun writeMaxSmb(value: Double) {
                 work.maxSMB = value
             }
@@ -3017,6 +3042,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
             latentState = latentState,
             recoveryBurden = thermalBelief?.recoveryBurden ?: 0.0,
             nowMs = nowMs,
+            hypoLineMgdl = PostHypoThreshold.mgdl(PatientEventMemoryCalculator.DEFAULT_HYPO_LINE_MGDL, work.pregnancyApplied),
         )
     }
 
@@ -4053,6 +4079,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                     minBgLookback75m = minBg75,
                     estimatedRa = ra,
                     mealChannelHint = mealChannel,
+                    reboundLowMgdl = PostHypoThreshold.mgdl(CorrectionAggressionGate.REBOUND_MIN_BG_LOOKBACK_MGDL, work.pregnancyApplied),
                 )
             },
             riseConfirmationSource = AimiRiseConfirmation {
@@ -4117,7 +4144,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                 refreshPhysiologicalPhase(rt, deltaNow, steps, hr, rhr, base)
                 work.lastPhysiologicalPhaseOutput
             },
-            mealSafety = AimiMealSafety { explicit, iobData -> buildMealSafetyContext(explicit, iobData) },
+            mealSafety = AimiMealSafety { explicit, _ -> buildMealSafetyContext(explicit) },
             absorption = AimiMealAbsorption { deltaNow, steps, hr, rhr, mealContext, lastBolus, nowMs ->
                 refreshMealAbsorptionPhase(deltaNow, steps, hr, rhr, mealContext, lastBolus, nowMs)
             },
@@ -4319,6 +4346,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                 override fun targetBg() = this@DetermineBasalaimiSMB2.targetBg
             },
             manualBoostActive = work.manualBoostActive,
+            pregnancyTargetCeilingMgdl = work.gestationTargetCeilingMgdl,
         )
         return GlobalAimiBasalScheduleBootstrap(
             pumpCaps = schedule.pumpCaps,
@@ -4502,8 +4530,6 @@ class DetermineBasalaimiSMB2 @Inject constructor(
         paiBaseSensitivity: Double,
         honeymoon: Boolean,
         tirbasal3B: Double?,
-        tirbasal3IR: Double?,
-        tirbasal3A: Double?,
         tirbasalhAP: Double?,
         lastHourTIRAbove: Double?,
         iobPeakMinutes: Double,
@@ -4521,8 +4547,6 @@ class DetermineBasalaimiSMB2 @Inject constructor(
             paiBaseSensitivity = paiBaseSensitivity,
             honeymoon = honeymoon,
             tirbasal3B = tirbasal3B,
-            tirbasal3IR = tirbasal3IR,
-            tirbasal3A = tirbasal3A,
             tirbasalhAP = tirbasalhAP,
             lastHourTIRAbove = lastHourTIRAbove,
             iobPeakMinutes = iobPeakMinutes,
@@ -4538,13 +4562,17 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                 override fun aimiLimit() = work.aimilimit
                 override fun setAimiLimit(value: Float) { work.aimilimit = value }
                 override fun adaptiveMult() = this@DetermineBasalaimiSMB2.causalState.adaptiveMult
-                override fun setVariableSensitivity(value: Float) { variableSensitivity = value }
+                override fun setVariableSensitivity(value: Float) {
+                    isfCascade.stage(IsfCascadeTrace.STAGE_BASAL_DECISION)
+                    variableSensitivity = value
+                }
             },
             smooth = AimiSmoothBasalRate { tddRecent, tddPrevious, currentBasalRate ->
                 basalDecisionEngine.smoothBasalRate(tddRecent, tddPrevious, currentBasalRate)
             },
             hour = AimiDecisionLocalHour { aimiLocalHour() },
             reactivity = AimiUnifiedReactivityFactor { unifiedReactivityLearner.globalFactor },
+            gestationApplied = work.gestationTargetCeilingMgdl != null,
         )
         return AimiBasalAimiThroughPaiStageSnapshot(
             timenowHour = stage.timenowHour,
@@ -4574,6 +4602,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
         physioMultipliers: PhysioMultipliersMTR,
         exerciseInsulinLockoutActive: Boolean,
     ): Double {
+        isfCascade.stage(IsfCascadeTrace.STAGE_PHYSIO_AND_STRESS_FLOOR)
         this.variableSensitivity = WorkingIsf.finalize(
             workingIsfMgdlPerU = this.variableSensitivity.toDouble(),
             physioIsfFactor = physioMultipliers.isfFactor,
@@ -4626,6 +4655,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
             else AuditorProfileFactorCodes.PATH_SHADOW
         if (!floored.applied) return
         auditorProfileTick.isfAppliedFactor = floored.effective
+        isfCascade.stage(IsfCascadeTrace.STAGE_AUDITOR)
         this.variableSensitivity = (floored.workingAdjustedMgdl ?: raw.workingMgdl).toFloat()
         work.consoleLog.add(
             "🧪 AUDITOR_ISF ${aimiFmt1(raw.workingMgdl)} -> ${aimiFmt1(this.variableSensitivity.toDouble())} (x${aimiFmt3(floored.effective)}, floor ${aimiFmt1(floored.lowerBoundMgdl ?: 0.0)})"
@@ -4818,6 +4848,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
             consoleLog = work.consoleLog,
             texts = rh,
             calls = object : AimiPkpdTargetCalls {
+                override fun declaredMeal() = work.lastDeclaredMeal
                 override fun mealAbsorptionOutput() = work.lastMealAbsorptionOutput
                 override fun uamHypothesis() = causalState.lastUamHypothesisState
                 override fun latentState() = causalState.lastPhysioLatentState
@@ -4876,7 +4907,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                     return snap?.minPredMgdl to snap?.eventualMgdl
                 }
                 override fun mealSafetyContext(iobData: IobTotal) =
-                    buildMealSafetyContext(isExplicitAdvisorRun = false, iobData = iobData)
+                    buildMealSafetyContext(isExplicitAdvisorRun = false)
                 override fun mealCertainty() = work.lastMealCertainty
                 override fun setRiskEnvelope(envelope: AimiRiskEnvelope) {
                     cachedRiskEnvelopeDecision = envelope
@@ -6307,7 +6338,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                     work.lastInsulinStackingEvaluation?.kind == InsulinStackingStance.Kind.SURVEILLANCE_IOB
                 override fun mealContext() = MealSafetyContext(
                     mealModeActive = work.mealTime || lunchTime || dinnerTime || work.snackTime || highCarbTime || bfastTime,
-                    manualBolusAgeMin = internalLastSmbMillis.takeIf { it > 0L }?.let { (dateUtil.now() - it) / 60000.0 },
+                    manualBolusAgeMin = manualBolusAgeMin(),
                     inferredMealSignal = inferredMealSafetyIntent(),
                 )
                 override fun sanitizedPredictedEventual(): Pair<Double, Double> =
@@ -6434,8 +6465,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                 override fun stackingKind() = work.lastInsulinStackingEvaluation?.kind
                 override fun mealModeActive() =
                     work.mealTime || lunchTime || dinnerTime || work.snackTime || highCarbTime || bfastTime
-                override fun manualBolusAgeMin() =
-                    internalLastSmbMillis.takeIf { it > 0L }?.let { (dateUtil.now() - it) / 60000.0 }
+                override fun manualBolusAgeMin() = this@DetermineBasalaimiSMB2.manualBolusAgeMin()
                 override fun inferredMealIntent() = inferredMealSafetyIntent()
                 override fun predictedBg() = this@DetermineBasalaimiSMB2.predictedBg
                 override fun eventualBg() = work.eventualBG
@@ -7647,6 +7677,8 @@ class DetermineBasalaimiSMB2 @Inject constructor(
         decisionCtx.adjustments.dose_terminal_snapshot = lastDoseTerminalSnapshot?.toJsonObject()
         decisionCtx.adjustments.tube_advisor = lastTubeAdvisorTrace
         decisionCtx.adjustments.pkpd_soft_floor = lastPkpdSoftFloorTelemetry?.toJsonObject()
+        decisionCtx.adjustments.isf_cascade = isfCascade.toJsonObject()
+        isfCascade.consoleLines().forEach { work.consoleLog.add(it) }
         decisionCtx.adjustments.basal_terminal = lastBasalTerminalTelemetry
         decisionCtx.adjustments.traj_bridge = buildTrajBridgeTelemetry()
         decisionCtx.adjustments.adaptive_basal = lastAdaptiveBasalTrace
@@ -8163,6 +8195,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
         // First of the two applications of the stress floor — see this function's KDoc. Idempotent,
         // and inert when the key is off (`stress_floor_isf_mgdl` is null then).
         sens = WorkingIsf.raiseToStressFloor(sens, profile.stress_floor_isf_mgdl)
+        isfCascade.stage(IsfCascadeTrace.STAGE_FUSION)
         variableSensitivity = sens.toFloat()
 
         if (fusedSensitivity != null) {
@@ -8539,7 +8572,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                     recordPkpdSoftFloor(curves)
                 }
                 override fun mealSafetyContext(isExplicitAdvisorRun: Boolean, iobData: IobTotal) =
-                    buildMealSafetyContext(isExplicitAdvisorRun, iobData)
+                    buildMealSafetyContext(isExplicitAdvisorRun)
                 override fun phaseClassifierInput(
                     rT: RT,
                     combinedDelta: Float,
@@ -8639,7 +8672,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                 consoleLog = work.consoleLog,
                 calls = object : AimiSafetyHaltCalls {
                     override fun mealSafetyContext(isExplicitAdvisorRun: Boolean, iobData: IobTotal) =
-                        buildMealSafetyContext(isExplicitAdvisorRun, iobData)
+                        buildMealSafetyContext(isExplicitAdvisorRun)
                     override fun projectionInput(
                         targetBgValue: Double,
                         cobValue: Double,
@@ -8828,7 +8861,25 @@ class DetermineBasalaimiSMB2 @Inject constructor(
      */
     private val trainingCsvWriter by lazy { AimiTrainingCsvWriter(storage, aapsLogger) }
     private val pkpdIntegration = PkPdIntegration(preferences, pkPdLearnedState, behaviorProfileSource)
-    private var variableSensitivity = 0.0f
+    /** Records every write to [variableSensitivity]. Observation only, see [IsfCascadeTrace]. */
+    private val isfCascade = IsfCascadeTrace()
+
+    /**
+     * The sensitivity the dose really reads, mg/dL per unit.
+     *
+     * Every write passes through [IsfCascadeTrace.note], so the export can say which step of the
+     * chain moved it. The setter changes no value.
+     *
+     * It keeps Kotlin's own backing field rather than a second property, so the field is still
+     * named `variableSensitivity` and the shell trace tests can still set it by reflection. Such a
+     * write goes straight to the field and is not recorded, which is right: a value a test injects
+     * is not a step of the cascade.
+     */
+    private var variableSensitivity: Float = 0.0f
+        set(value) {
+            isfCascade.note(field, value)
+            field = value
+        }
     private var averageBeatsPerMinute = 0.0
     private var averageBeatsPerMinute10 = 0.0
     private var averageBeatsPerMinute60 = 0.0
@@ -8887,6 +8938,16 @@ class DetermineBasalaimiSMB2 @Inject constructor(
         kineticsContextMemory.runTick(tickTimeMs, posteriorAfterTick = { work.lastPatientState?.causalPosterior }, tick = tick)
     /** Cascade D4 / C1 — single dose terminal pair for the tick (post-Authority + thin Clamp). */
     private var lastDoseTerminalSnapshot: DoseTerminalSnapshot? = null
+
+    /** The time of the tick that wrote [lastDoseTerminalSnapshot]. */
+    private var lastDoseTerminalAtMs: Long = 0L
+
+    /**
+     * The dose-facing terminal of the tick before, kept across the reset of the tick scratch. The
+     * legacy meal modes run before the prediction stage of their own tick, so this is the only
+     * prediction their prebolus can see. See [LegacyPrebolusStandDown].
+     */
+    private var previousTickDoseTerminal: LegacyPrebolusStandDown.Previous? = null
 
     private fun predictionAuthorityEnabled(): Boolean =
         preferences.get(BooleanKey.OApsAIMIPredictionAuthorityEnabled)
@@ -9138,6 +9199,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
             override fun sportTime() = work.sportTime
             override fun setSnapshot(value: DoseTerminalSnapshot) {
                 lastDoseTerminalSnapshot = value
+                lastDoseTerminalAtMs = dateUtil.now()
             }
             override fun applyTube(
                 profile: OapsProfileAimi,
@@ -10121,6 +10183,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
             isConfirmedHighRise = work.isConfirmedHighRiseThisTick,
             postHypoHint = postHypoHint,
             declaredMealEpisode = declaredMealWindowActive(),
+            reboundLowMgdl = PostHypoThreshold.mgdl(CorrectionAggressionGate.REBOUND_MIN_BG_LOOKBACK_MGDL, work.pregnancyApplied),
         )
     }
 
@@ -10658,7 +10721,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
         val floor = PredictiveHypoEvaluator.floor(hypoGuard)
         val effectiveMealContext = mealContext ?: MealSafetyContext(
             mealModeActive = work.mealTime || lunchTime || dinnerTime || work.snackTime || highCarbTime || bfastTime,
-            manualBolusAgeMin = internalLastSmbMillis.takeIf { it > 0L }?.let { (dateUtil.now() - it) / 60000.0 },
+            manualBolusAgeMin = manualBolusAgeMin(),
             inferredMealSignal = inferredMealSafetyIntent(),
         )
 
@@ -11964,6 +12027,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
             lastHypoBelow70At = causalState.lastHypoBelow70At,
             now = now,
             uamConfidence = { AimiUamHandler.confidenceOrZero() },
+            hypoBelowMgdl = PostHypoThreshold.mgdl(AimiPostHypoClassifier.DEFAULT_HYPO_BELOW_MGDL, work.pregnancyApplied),
         )
         causalState.lastHypoBelow70At = step.lastHypoBelow70At
         if (step.reason.isNotEmpty()) reason.append(step.reason)
@@ -12424,8 +12488,9 @@ class DetermineBasalaimiSMB2 @Inject constructor(
         val recentDeltas = getRecentDeltas()
         val predicted = predictedDelta(recentDeltas)
 
-        // 🛡️ Fallback baseline (always available, no IO)
-        val finalRefinedSMB: Float = calculateSMBFromModel()
+        // 🛡️ Fallback baseline (always available, no IO). With the ML direct trial (D7-19) the
+        // refinement runs on the TFLite value: it only builds the reference, never the dose.
+        val finalRefinedSMB: Float = work.mlTick?.directTrialTfliteU() ?: calculateSMBFromModel()
 
         // 🧠 Feature vector (10 physio + 1 trendIndicator)
         val trendIndicator = calculateTrendIndicator(
@@ -12677,6 +12742,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
             preferences = preferences,
             consoleLog = work.consoleLog,
             calls = object : AimiPkpdCurveCalls {
+                override fun declaredMeal() = work.lastDeclaredMeal
                 override fun setAdvancedCurves(curves: AdvancedPredictionCurves) {
                     work.lastAdvancedPredictionCurves = curves
                 }
@@ -12901,14 +12967,26 @@ class DetermineBasalaimiSMB2 @Inject constructor(
         aapsLogger.info(LTag.APS, "╚═══════════════════════════════════════════════╝")
     }
 
-    private fun applyGestationalAutopilot(profile: OapsProfileAimi) {
+    private fun applyGestationalAutopilot(profile: OapsProfileAimi, tdd7Days: Double) {
+        // Reset every tick: the limits and the target follow only a mode that is applied now.
+        work.gestationCapFactor = 1.0
+        work.gestationTargetCeilingMgdl = null
         try {
             if (preferences.get(BooleanKey.OApsAIMIpregnancy)) {
-                val dueDateString = preferences.get(app.aaps.plugins.aps.openAPSAIMI.keys.AimiStringKey.PregnancyDueDateString)
+                val dueDateString = preferences.get(app.aaps.plugins.aps.openAPSAIMI.keys.AimiStringKey.PregnancyDueDateString).trim()
                 if (dueDateString.isNotEmpty()) {
+                    val dueDate = runCatching { KxLocalDate.parse(dueDateString) }.getOrNull()
+                    if (dueDate == null) {
+                        aapsLogger.error(LTag.APS, "Pregnancy due date is not YYYY-MM-DD: $dueDateString")
+                        work.consoleLog.add("🤰 PREGNANCY MODE ON but the due date '$dueDateString' is not YYYY-MM-DD (e.g. 2027-03-15): mode NOT applied")
+                        return
+                    }
                     try {
-                        val dueDate = KxLocalDate.parse(dueDateString)
                         val gState = gestationalAutopilot.calculateState(dueDate)
+                        if (!gState.applied) {
+                            work.consoleLog.add("🤰 PREGNANCY MODE ON but NOT applied: ${gState.description} (due date $dueDateString)")
+                            return
+                        }
                         val mult = gestationalAutopilot.getProfileMultipliers(gState)
 
                         val factorBasal = mult["basal"] ?: 1.0
@@ -12922,12 +13000,35 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                         profile.current_basal *= factorBasal
                         profile.sens *= factorISF
                         profile.carb_ratio *= factorCR
-                        profile.variable_sens *= factorISF
+                        // The dynamic ISF comes from the TDD, which already shows part of the rise:
+                        // it gets only the part of the factor that the TDD does not show yet.
+                        val tddBefore = preferences.get(DoubleKey.OApsAIMIPregnancyPreTdd)
+                        val dynIsfFactor = GestationalAutopilot.dynamicIsfFactor(factorBasal, tdd7Days, tddBefore)
+                        profile.variable_sens /= dynIsfFactor
 
                         aapsLogger.debug(LTag.APS, "🤰 Pregnancy Mode Active: Week ${gState.gestationalWeek} (${gState.description}) -> Basal*${factorBasal}, ISF*${factorISF}")
                         work.consoleLog.add("🤰 GESTATION ACTIVE: ${gState.gestationalWeek.toInt()} SA (${gState.description})")
                         work.consoleLog.add("   └ Factors: Basal x${aimiFmt2(factorBasal)} | ISF x${aimiFmt2(factorISF)} | CR x${aimiFmt2(factorCR)}")
-                        work.consoleLog.add("   └ Adjusted: Basal ${aimiFmt2(oldBasal)}->${aimiFmt2(profile.current_basal)} | ISF ${oldISF.toInt()}->${profile.sens.toInt()}")
+                        if (tddBefore > 0.0 && tdd7Days.isFinite() && tdd7Days > 0.0) {
+                            work.consoleLog.add(
+                                "   └ TDD 7d ${aimiFmt1(tdd7Days)} vs before ${aimiFmt1(tddBefore)} U/d (x${aimiFmt2(tdd7Days / tddBefore)} already) -> dynamic ISF /${aimiFmt2(dynIsfFactor)}"
+                            )
+                        } else {
+                            work.consoleLog.add("   └ Dynamic ISF /${aimiFmt2(dynIsfFactor)} (full curve: set 'Total daily insulin before pregnancy' to avoid counting the rise twice)")
+                        }
+                        work.consoleLog.add("   └ Adjusted: Basal ${aimiFmt2(oldBasal)}->${aimiFmt2(profile.current_basal)} | ISF ${oldISF.toInt()}->${profile.sens.toInt()} | CR ${aimiFmt1(oldCR)}->${aimiFmt1(profile.carb_ratio)}")
+
+                        // The SMB and IOB limits follow the same need (scaled in the tick clock), and
+                        // the target is held at or under the pregnancy ceiling (basal schedule).
+                        work.gestationCapFactor = factorBasal
+                        work.gestationTargetCeilingMgdl = GestationalAutopilot.TARGET_CEILING_MGDL
+                        work.consoleLog.add(
+                            "   └ Target <= ${GestationalAutopilot.TARGET_CEILING_MGDL.toInt()} mg/dL (no temp target) | " +
+                                "MaxSMB/MaxIOB x${aimiFmt2(factorBasal)} | Max basal ${aimiFmt2(profile.max_basal)} U/h stays your setting"
+                        )
+                        if (gState.status == GestationalAutopilot.Status.ACTIVE_PAST_DUE_DATE) {
+                            work.consoleLog.add("   ⚠️ Past the due date: turn the pregnancy mode OFF right after birth (need drops fast)")
+                        }
                     } catch (e: Exception) {
                         aapsLogger.error(LTag.APS, "Error parsing pregnancy due date: $dueDateString", e)
                     }
@@ -13043,6 +13144,8 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                 } else 1.0,
                 isConfirmedHighRise = isConfirmedHighRise,
                 minBgLookbackMgdl = minBgLookbackMgdl,
+                postHypoLowMgdl = PostHypoThreshold.mgdl(SmbMpcPiBlend.POST_HYPO_BG_THRESHOLD_MGDL, work.pregnancyApplied),
+                mlTrialTfliteU = work.mlTick?.directTrialTfliteU(),
             ),
             SmbInstructionExecutor.Hooks(
                 refineSmb = { combined, short, long, predicted, profileInput ->
@@ -13073,7 +13176,8 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                 logDataMl = { predicted -> logDataMLToCsv(predicted) },
                 logData = { predicted, given -> logDataToCsv(predicted, given) },
                 roundBasal = { value -> roundBasal(value) },
-                roundDouble = { value, digits -> round(value, digits) }
+                roundDouble = { value, digits -> round(value, digits) },
+                reportReference = { reference -> work.mlTick?.reportReference(rT, reference) { work.consoleLog.add(it) } },
             )
         )
     }
@@ -13162,6 +13266,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
             delta = delta.toDouble(),
             hasHypoRecovery = work.lastContextSnapshot?.hasHypoRecovery == true,
             postHypo = work.lastPostHypoDeliveryAuthority,
+            previousTerminal = previousTickDoseTerminal,
             lastBolusSmbUnit = work.lastBolusSMBUnit,
             lastSmbCapped = work.lastSmbCapped,
             lastSmbFinal = work.lastSmbFinal,
@@ -13315,7 +13420,8 @@ class DetermineBasalaimiSMB2 @Inject constructor(
     private fun postHypoRecoveryActive(): Boolean {
         val target = targetBg.toDouble().takeIf { it > 0.0 } ?: 100.0
         if (PostHypoAggressiveRiseExit.shouldExit(bg, target, delta.toDouble())) return false
-        return minBgInLastMinutes(45) < 60.0 || minBgInLastMinutes(30) < 70.0
+        // 60 is already under the pregnancy threshold; only the 30-min rule follows [PostHypoThreshold].
+        return minBgInLastMinutes(45) < 60.0 || minBgInLastMinutes(30) < PostHypoThreshold.mgdl(70.0, work.pregnancyApplied)
     }
 
     private fun refreshEffortActivityBelief() {
@@ -13887,9 +13993,7 @@ class DetermineBasalaimiSMB2 @Inject constructor(
         val ngrConfig = continued.ngrConfig
         val tir1DAYIR = continued.tir1DAYIR
         val lastHourTIRAbove = continued.lastHourTIRAbove
-        val tirbasal3IR = continued.tirbasal3IR
         val tirbasal3B = continued.tirbasal3B
-        val tirbasal3A = continued.tirbasal3A
         val tirbasalhAP = continued.tirbasalhAP
         val circadianMinute = continued.circadianMinute
         val circadianSecond = continued.circadianSecond
@@ -14305,8 +14409,6 @@ class DetermineBasalaimiSMB2 @Inject constructor(
                         paiBaseSensitivity = paiBaseSensitivity,
                         honeymoon = honeymoon,
                         tirbasal3B = tirbasal3B,
-                        tirbasal3IR = tirbasal3IR,
-                        tirbasal3A = tirbasal3A,
                         tirbasalhAP = tirbasalhAP,
                         lastHourTIRAbove = lastHourTIRAbove,
                         iobPeakMinutes = iobPeakMinutes,
@@ -15331,15 +15433,13 @@ class DetermineBasalaimiSMB2 @Inject constructor(
     }
 
     // Safety (LGS / hypo): [trySafetyStart] entry.
-    private fun buildMealSafetyContext(isExplicitAdvisorRun: Boolean, iobData: IobTotal): MealSafetyContext {
+    private fun buildMealSafetyContext(isExplicitAdvisorRun: Boolean): MealSafetyContext {
         val advisorTime = preferences.get(DoubleKey.OApsAIMILastEstimatedCarbTime).toLong()
         val advisorCarbs = preferences.get(DoubleKey.OApsAIMILastEstimatedCarbs)
         val advisorFresh = advisorCarbs > 0.0 && (dateUtil.now() - advisorTime) < 60 * 60_000L
-        val effectiveLastBolusMs = kotlin.math.max(iobData.lastBolusTime, internalLastSmbMillis).takeIf { it > 0L }
-        val manualBolusAgeMin = effectiveLastBolusMs?.let { (dateUtil.now() - it) / 60000.0 }
         return MealSafetyContext(
             mealModeActive = work.mealTime || lunchTime || dinnerTime || work.snackTime || highCarbTime || bfastTime,
-            manualBolusAgeMin = manualBolusAgeMin,
+            manualBolusAgeMin = manualBolusAgeMin(),
             mealAdvisorCarbsFresh = advisorFresh,
             explicitMealTrigger = isExplicitAdvisorRun,
             inferredMealSignal = inferredMealSafetyIntent(),

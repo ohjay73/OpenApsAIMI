@@ -71,7 +71,7 @@ interface NsClient : Sync {
 
     /**
      * Whether the master currently ALLOWS remote (client-control) commands — its "stop/allow communication"
-     * switch (`BooleanKey.HardenedMode`), synced master→client. Always `true` on a master. On a client: `true`
+     * switch (`BooleanKey.AllowClientControl`), synced master→client. Always `true` on a master. On a client: `true`
      * unless it is paired AND the master has the switch off (so an unpaired client shows the generic
      * unreachable message, not this one). Folded into [masterReachable] so a disabled switch blocks commands
      * fast instead of letting them silently time out, and surfaced to the UI so the offline banner can show a
@@ -181,4 +181,13 @@ interface NsClient : Sync {
      * Next synchronization will start from scratch
      */
     suspend fun resetToFullSync()
+
+    /**
+     * Sends [summary] to Nightscout as one `AIMI Daily Physio` treatment. A second call for the same
+     * day updates the same document (same time and event type).
+     *
+     * @return true when Nightscout stored it; false when it was not sent (not connected, upload off,
+     *   or an error). The caller tries again later.
+     */
+    suspend fun uploadDailyPhysio(summary: DailyPhysioSummary): Boolean = false
 }

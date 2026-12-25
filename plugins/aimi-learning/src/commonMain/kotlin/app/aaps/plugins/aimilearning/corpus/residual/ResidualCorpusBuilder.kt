@@ -9,7 +9,7 @@ import app.aaps.plugins.aimilearning.corpus.CorpusPresence
 import app.aaps.plugins.aimilearning.corpus.CorpusProvenance
 import app.aaps.plugins.aimilearning.corpus.CorpusRow
 import app.aaps.plugins.aimilearning.corpus.CorpusSchema
-import app.aaps.plugins.aimilearning.corpus.value.SampleDecisionOrigin
+import app.aaps.plugins.aimilearning.corpus.SampleDecisionOrigin
 import app.aaps.plugins.aimilearning.enrich.ExclusionFlags
 import app.aaps.plugins.aimilearning.inference.SmbFallBackReason
 import app.aaps.plugins.aimilearning.inference.SmbFeatureVector
@@ -53,6 +53,11 @@ data class ResidualCorpusSample(
     val appliedAdjustmentU: Double?,
     /** Regime id of the row: a change of id between two rows in time order is a regime event (spec 2 step 2). */
     val regimeId: Int,
+    /**
+     * True when the regime of the row is not coherent with the current regime (spec 7 D7-17): the
+     * row gets [CorpusMarker.REGIME_INCOHERENT] and the training leaves it out.
+     */
+    val regimeIncoherent: Boolean = false,
 )
 
 /** Why a sample is not in the RESIDUAL corpus. Each excluded sample is counted once, for the first reason in this order. */
@@ -242,6 +247,7 @@ object ResidualCorpusBuilder {
         var markers = 0
         if (sample.exclusionFlags and ExclusionFlags.F6_SMB_SHADOW != 0) markers = markers or CorpusMarker.SHADOW
         if (isMlInfluenced(sample)) markers = markers or CorpusMarker.ML_INFLUENCED
+        if (sample.regimeIncoherent) markers = markers or CorpusMarker.REGIME_INCOHERENT
         return CorpusRow(
             timestampMs = sample.timestampMs,
             rowId = sample.rowId,
