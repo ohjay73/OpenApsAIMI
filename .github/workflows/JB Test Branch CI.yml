@@ -58,11 +58,8 @@ jobs:
 
             emit_masked KEYSTORE_BASE64   "$(printf '%s' "$DECODED" | cut -d'|' -f1)"
             emit_masked KEYSTORE_PASSWORD "$(printf '%s' "$DECODED" | cut -d'|' -f2)"
-            emit_masked KEYSTORE_ALIAS    "$(printf '%s' "$DECODED" | cut -d'|' -f3)"
-            emit_masked KEYSTORE_KEYPASS  "$(printf '%s' "$DECODED" | cut -d'|' -f4)"
-
-            emit_masked KEY_ALIAS    "$(printf '%s' "$DECODED" | cut -d'|' -f3)"
-            emit_masked KEY_PASSWORD "$(printf '%s' "$DECODED" | cut -d'|' -f4)"
+            emit_masked KEY_ALIAS         "$(printf '%s' "$DECODED" | cut -d'|' -f3)"
+            emit_masked KEY_PASSWORD      "$(printf '%s' "$DECODED" | cut -d'|' -f4)"
 
             echo "✅ Keystore parameters extracted from KEYSTORE_SET"
           else
@@ -135,10 +132,13 @@ jobs:
 
           token = os.environ["ACCESS_TOKEN"]
           root_id = os.environ["GDRIVE_ROOT_FOLDER_ID"]
+          safe_branch = os.environ["BRANCH_NAME"].replace("/", "_")
           commit_sha = os.environ["GITHUB_SHA"][:7]
           build_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+          top_folder_name = "github web build"
+          branch_folder_name = safe_branch
           run_folder_name = f"{build_date}_{commit_sha}"
-          parent_folder_name = "github web build"
 
           headers = {
               "Authorization": f"Bearer {token}",
@@ -180,19 +180,24 @@ jobs:
               with urllib.request.urlopen(req) as resp:
                   return json.loads(resp.read().decode("utf-8"))["id"]
 
-          parent_id = find_folder(parent_folder_name, root_id)
-          if parent_id:
-              print(f"📁 Reusing existing folder '{parent_folder_name}' ({parent_id})")
-          else:
-              parent_id = create_folder(parent_folder_name, root_id)
-              print(f"📁 Created folder '{parent_folder_name}' ({parent_id})")
+          def get_or_create(name, parent_id):
+              existing = find_folder(name, parent_id)
+              if existing:
+                  print(f"📁 Reusing existing folder '{name}' ({existing})")
+                  return existing
+              new_id = create_folder(name, parent_id)
+              print(f"📁 Created folder '{name}' ({new_id})")
+              return new_id
 
-          run_folder_id = create_folder(run_folder_name, parent_id)
+          top_id = get_or_create(top_folder_name, root_id)
+          branch_id = get_or_create(branch_folder_name, top_id)
+          run_folder_id = create_folder(run_folder_name, branch_id)
           print(f"📁 Created build folder '{run_folder_name}' ({run_folder_id})")
 
+          folder_path = f"{top_folder_name}/{branch_folder_name}/{run_folder_name}"
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
               env_file.write(f"GDRIVE_TARGET_FOLDER_ID={run_folder_id}\n")
-              env_file.write(f"GDRIVE_TARGET_FOLDER_NAME={run_folder_name}\n")
+              env_file.write(f"GDRIVE_TARGET_FOLDER_NAME={folder_path}\n")
           EOF
 
       - name: Build APK
@@ -222,7 +227,7 @@ jobs:
 
       - name: Upload APK to Google Drive
         run: |
-          echo "☁️ Uploading $APK_NAME to 'github web build/$GDRIVE_TARGET_FOLDER_NAME'..."
+          echo "☁️ Uploading $APK_NAME to '$GDRIVE_TARGET_FOLDER_NAME'..."
           METADATA="{\"name\": \"$APK_NAME\", \"parents\": [\"$GDRIVE_TARGET_FOLDER_ID\"]}"
           curl -sS --fail-with-body -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
