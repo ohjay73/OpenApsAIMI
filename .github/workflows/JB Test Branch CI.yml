@@ -20,11 +20,10 @@ on:
 
 jobs:
   build:
-    name: Build AAPS (${{ github.ref_name }})
+    name: Build AAPS
     runs-on: ubuntu-latest
     env:
       GRADLE_OPTS: "-Dorg.gradle.workers.max=4"
-      BRANCH_NAME: ${{ github.ref_name }}
 
     steps:
       - name: Checkout repository
@@ -159,7 +158,7 @@ jobs:
         run: |
           VARIANT="${{ github.event.inputs.buildVariant }}"
           TASK="assemble$(tr '[:lower:]' '[:upper:]' <<< ${VARIANT:0:1})${VARIANT:1}"
-          echo "🔨 Running ./gradlew $TASK on branch '$BRANCH_NAME' with 4 workers..."
+          echo "🔨 Running ./gradlew $TASK with 4 workers..."
           ./gradlew "$TASK" \
             -Dorg.gradle.workers.max=4 \
             -Pandroid.injected.signing.store.file="$KEYSTORE_PATH" \
@@ -174,15 +173,13 @@ jobs:
             echo "❌ No APK found!"
             exit 1
           fi
-          ORIG_NAME=$(basename "$APK_PATH")
-          SAFE_BRANCH=$(echo "$BRANCH_NAME" | tr '/' '_')
           echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
-          echo "APK_NAME=${SAFE_BRANCH}_${ORIG_NAME}" >> "$GITHUB_ENV"
-          echo "✅ Found APK: $APK_PATH (will upload as ${SAFE_BRANCH}_${ORIG_NAME})"
+          echo "APK_NAME=$(basename "$APK_PATH")" >> "$GITHUB_ENV"
+          echo "✅ Found APK: $APK_PATH"
 
       - name: Upload APK to Google Drive
         run: |
-          echo "☁️ Uploading $APK_NAME (branch: $BRANCH_NAME) to Google Drive..."
+          echo "☁️ Uploading $APK_NAME to Google Drive..."
           METADATA="{\"name\": \"$APK_NAME\"}"
           curl -sS -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
