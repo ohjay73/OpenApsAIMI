@@ -20,10 +20,11 @@ on:
 
 jobs:
   build:
-    name: Build AAPS
+    name: Build AAPS (${{ github.ref_name }})
     runs-on: ubuntu-latest
     env:
       GRADLE_OPTS: "-Dorg.gradle.workers.max=4"
+      BRANCH_NAME: ${{ github.ref_name }}
 
     steps:
       - name: Checkout repository
@@ -102,7 +103,16 @@ jobs:
           python3 - <<'EOF'
           import base64, json, os, subprocess, tempfile, time, urllib.parse, urllib.request
 
-          sa = json.loads(os.environ["SA_JSON"])
+          raw = os.environ.get("SA_JSON", "").strip()
+          if not raw:
+              raise SystemExit("❌ GDRIVE_SERVICE_ACCOUNT_JSON is empty or not available to this branch/environment.")
+
+          try:
+              sa = json.loads(raw)
+          except json.JSONDecodeError:
+              decoded = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8")
+              sa = json.loads(decoded)
+
           now = int(time.time())
 
           def b64url(data: bytes) -> str:
@@ -158,8 +168,8 @@ jobs:
         run: |
           VARIANT="${{ github.event.inputs.buildVariant }}"
           TASK="assemble$(tr '[:lower:]' '[:upper:]' <<< ${VARIANT:0:1})${VARIANT:1}"
-          echo "🔨 Running ./gradlew $TASK with 4 workers..."
-          ./gradlew "$TASK" \
+          echo "🔨 Running ./gradlew :app:$TASK on branch '$BRANCH_NAME' with 4 workers..."
+          ./gradlew ":app:$TASK" \
             -Dorg.gradle.workers.max=4 \
             -Pandroid.injected.signing.store.file="$KEYSTORE_PATH" \
             -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
@@ -173,15 +183,17 @@ jobs:
             echo "❌ No APK found!"
             exit 1
           fi
+          ORIG_NAME=$(basename "$APK_PATH")
+          SAFE_BRANCH=$(echo "$BRANCH_NAME" | tr '/' '_')
           echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
-          echo "APK_NAME=$(basename "$APK_PATH")" >> "$GITHUB_ENV"
-          echo "✅ Found APK: $APK_PATH"
+          echo "APK_NAME=${SAFE_BRANCH}_${ORIG_NAME}" >> "$GITHUB_ENV"
+          echo "✅ Found APK: $APK_PATH (will upload as ${SAFE_BRANCH}_${ORIG_NAME})"
 
       - name: Upload APK to Google Drive
         run: |
-          echo "☁️ Uploading $APK_NAME to Google Drive..."
-          METADATA="{\"name\": \"$APK_NAME\"}"
-          curl -sS -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart" \
+          echo "☁️ Uploading $APK_NAME (branch: $BRANCH_NAME) to Google Drive folder..."
+          METADATA="{\"name\": \"$APK_NAME\", \"parents\": [\"1gagz9B7PauzPm7xfixq9ZU2wLj-yDRvw\"]}"
+          curl -sS --fail-with-body -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
             -F "metadata=$METADATA;type=application/json;charset=UTF-8" \
             -F "file=@$APK_PATH;type=application/vnd.android.package-archive"
