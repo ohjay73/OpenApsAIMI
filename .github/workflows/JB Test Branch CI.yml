@@ -31,11 +31,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Load JDK version
+        run: |
+          if [ -f ".github/jdk-map.json" ]; then
+            JAVA_VERSION=$(jq -r '.default // "17"' .github/jdk-map.json)
+            echo "☕ Loaded Java version $JAVA_VERSION from .github/jdk-map.json"
+          else
+            JAVA_VERSION="17"
+            echo "ℹ️ .github/jdk-map.json not found, defaulting to Java $JAVA_VERSION"
+          fi
+          echo "JAVA_VERSION=$JAVA_VERSION" >> "$GITHUB_ENV"
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: ${{ env.JAVA_VERSION }}
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
