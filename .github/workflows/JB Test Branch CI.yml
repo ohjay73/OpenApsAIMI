@@ -164,6 +164,34 @@ jobs:
           print("✅ Access token obtained via Service Account.")
           EOF
 
+      - name: Upload test file to Google Drive (pre-build check)
+        run: |
+          SAFE_BRANCH=$(echo "$BRANCH_NAME" | tr '/' '_')
+          BUILD_TIME=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
+          VARIANT="${{ github.event.inputs.buildVariant }}"
+          TEST_NAME="${SAFE_BRANCH}_upload_test.txt"
+          TEST_PATH="$RUNNER_TEMP/$TEST_NAME"
+
+          cat <<EOF > "$TEST_PATH"
+          GitHub Actions Google Drive Upload Test
+          Repository: ${{ github.repository }}
+          Branch: $BRANCH_NAME
+          Build Variant: $VARIANT
+          Commit: ${{ github.sha }}
+          Workflow Run: ${{ github.run_number }}
+          Timestamp: $BUILD_TIME
+          Target Folder ID: 1gagz9B7PauzPm7xfixq9ZU2wLj-yDRvw
+          EOF
+
+          echo "☁️ Uploading test file $TEST_NAME to Google Drive folder..."
+          METADATA="{\"name\": \"$TEST_NAME\", \"parents\": [\"1gagz9B7PauzPm7xfixq9ZU2wLj-yDRvw\"]}"
+          curl -sS --fail-with-body -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -F "metadata=$METADATA;type=application/json;charset=UTF-8" \
+            -F "file=@$TEST_PATH;type=text/plain"
+          echo ""
+          echo "✅ Test file upload complete."
+
       - name: Build APK
         run: |
           VARIANT="${{ github.event.inputs.buildVariant }}"
