@@ -103,7 +103,16 @@ jobs:
           python3 - <<'EOF'
           import base64, json, os, subprocess, tempfile, time, urllib.parse, urllib.request
 
-          sa = json.loads(os.environ["SA_JSON"])
+          raw = os.environ.get("SA_JSON", "").strip()
+          if not raw:
+              raise SystemExit("❌ GDRIVE_SERVICE_ACCOUNT_JSON is empty or not available to this branch/environment.")
+
+          try:
+              sa = json.loads(raw)
+          except json.JSONDecodeError:
+              decoded = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8")
+              sa = json.loads(decoded)
+
           now = int(time.time())
 
           def b64url(data: bytes) -> str:
