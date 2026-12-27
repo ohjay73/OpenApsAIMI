@@ -145,9 +145,10 @@ jobs:
               "Content-Type": "application/json; charset=UTF-8",
           }
 
-          def find_folder(name, parent_id):
+          def find_folder(name, parent_id, contains=False):
+              op = "contains" if contains else "="
               query = (
-                  f"name = '{name}' and "
+                  f"name {op} '{name}' and "
                   f"mimeType = 'application/vnd.google-apps.folder' and "
                   f"'{parent_id}' in parents and trashed = false"
               )
@@ -163,7 +164,7 @@ jobs:
               req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
               with urllib.request.urlopen(req) as resp:
                   files = json.loads(resp.read().decode("utf-8")).get("files", [])
-              return files[0]["id"] if files else None
+              return files[0] if files else None
 
           def create_folder(name, parent_id):
               body = json.dumps({
@@ -178,23 +179,27 @@ jobs:
                   method="POST",
               )
               with urllib.request.urlopen(req) as resp:
-                  return json.loads(resp.read().decode("utf-8"))["id"]
+                  return json.loads(resp.read().decode("utf-8"))
 
-          def get_or_create(name, parent_id):
-              existing = find_folder(name, parent_id)
+          def get_or_create(name, parent_id, match_substring=None):
+              if match_substring:
+                  existing = find_folder(match_substring, parent_id, contains=True)
+              else:
+                  existing = find_folder(name, parent_id, contains=False)
               if existing:
-                  print(f"📁 Reusing existing folder '{name}' ({existing})")
-                  return existing
-              new_id = create_folder(name, parent_id)
-              print(f"📁 Created folder '{name}' ({new_id})")
-              return new_id
+                  print(f"📁 Reusing existing folder '{existing['name']}' ({existing['id']})")
+                  return existing["id"], existing["name"]
+              created = create_folder(name, parent_id)
+              print(f"📁 Created folder '{created['name']}' ({created['id']})")
+              return created["id"], created["name"]
 
-          top_id = get_or_create(top_folder_name, root_id)
-          branch_id = get_or_create(branch_folder_name, top_id)
-          run_folder_id = create_folder(run_folder_name, branch_id)
-          print(f"📁 Created build folder '{run_folder_name}' ({run_folder_id})")
+          top_id, _ = get_or_create(top_folder_name, root_id)
+          branch_id, _ = get_or_create(branch_folder_name, top_id)
+          run_folder_id, actual_run_folder_name = get_or_create(
+              run_folder_name, branch_id, match_substring=commit_sha
+          )
 
-          folder_path = f"{top_folder_name}/{branch_folder_name}/{run_folder_name}"
+          folder_path = f"{top_folder_name}/{branch_folder_name}/{actual_run_folder_name}"
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
               env_file.write(f"GDRIVE_TARGET_FOLDER_ID={run_folder_id}\n")
               env_file.write(f"GDRIVE_TARGET_FOLDER_NAME={folder_path}\n")
@@ -205,33 +210,66 @@ jobs:
           VARIANT="${{ github.event.inputs.buildVariant }}"
           TASK="assemble$(tr '[:lower:]' '[:upper:]' <<< ${VARIANT:0:1})${VARIANT:1}"
           echo "🔨 Running ./gradlew :app:$TASK on branch '$BRANCH_NAME' with 4 workers..."
-          ./gradlew ":app:$TASK" \
-            -Dorg.gradle.workers.max=4 \
-            -Pandroid.injected.signing.store.file="$KEYSTORE_PATH" \
-            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
-            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
-            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
 
-      - name: Find built APK
+          if [ "$VARIANT" = "fullRelease" ]; then
+            echo "⌚ fullRelease selected — also building :wear:assembleFullRelease..."
+            ./gradlew ":app:$TASK" ":wear:assembleFullRelease" \
+              -Dorg.gradle.workers.max=4 \
+              -Pandroid.injected.signing.store.file="$KEYSTORE_PATH" \
+              -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+          else
+            ./gradlew ":app:$TASK" \
+              -Dorg.gradle.workers.max=4 \
+              -Pandroid.injected.signing.store.file="$KEYSTORE_PATH" \
+              -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+          fi
+
+      - name: Find built APKs
         run: |
-          APK_PATH=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
-          if [ -z "$APK_PATH" ]; then
-            echo "❌ No APK found!"
+          SAFE_BRANCH=$(echo "$BRANCH_NAME" | tr '/' '_')
+          VARIANT="${{ github.event.inputs.buildVariant }}"
+
+          APP_APK=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -z "$APP_APK" ]; then
+            echo "❌ No app APK found!"
             exit 1
           fi
-          ORIG_NAME=$(basename "$APK_PATH")
-          SAFE_BRANCH=$(echo "$BRANCH_NAME" | tr '/' '_')
-          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
-          echo "APK_NAME=${SAFE_BRANCH}_${ORIG_NAME}" >> "$GITHUB_ENV"
-          echo "✅ Found APK: $APK_PATH (will upload as ${SAFE_BRANCH}_${ORIG_NAME})"
+          echo "APP_APK_PATH=$APP_APK" >> "$GITHUB_ENV"
+          echo "APP_APK_NAME=${SAFE_BRANCH}_$(basename "$APP_APK")" >> "$GITHUB_ENV"
+          echo "✅ Found app APK: $APP_APK"
 
-      - name: Upload APK to Google Drive
+          if [ "$VARIANT" = "fullRelease" ]; then
+            WEAR_APK=$(find wear/build/outputs/apk -name "*.apk" | head -n 1)
+            if [ -z "$WEAR_APK" ]; then
+              echo "❌ No wear APK found!"
+              exit 1
+            fi
+            echo "WEAR_APK_PATH=$WEAR_APK" >> "$GITHUB_ENV"
+            echo "WEAR_APK_NAME=${SAFE_BRANCH}_$(basename "$WEAR_APK")" >> "$GITHUB_ENV"
+            echo "✅ Found wear APK: $WEAR_APK"
+          fi
+
+      - name: Upload APKs to Google Drive
         run: |
-          echo "☁️ Uploading $APK_NAME to '$GDRIVE_TARGET_FOLDER_NAME'..."
-          METADATA="{\"name\": \"$APK_NAME\", \"parents\": [\"$GDRIVE_TARGET_FOLDER_ID\"]}"
-          curl -sS --fail-with-body -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true" \
-            -H "Authorization: Bearer $ACCESS_TOKEN" \
-            -F "metadata=$METADATA;type=application/json;charset=UTF-8" \
-            -F "file=@$APK_PATH;type=application/vnd.android.package-archive"
-          echo ""
-          echo "✅ Upload complete."
+          upload_file() {
+            local file_path="$1"
+            local file_name="$2"
+            echo "☁️ Uploading $file_name to '$GDRIVE_TARGET_FOLDER_NAME'..."
+            METADATA="{\"name\": \"$file_name\", \"parents\": [\"$GDRIVE_TARGET_FOLDER_ID\"]}"
+            curl -sS --fail-with-body -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true" \
+              -H "Authorization: Bearer $ACCESS_TOKEN" \
+              -F "metadata=$METADATA;type=application/json;charset=UTF-8" \
+              -F "file=@$file_path;type=application/vnd.android.package-archive"
+            echo ""
+            echo "✅ Uploaded $file_name."
+          }
+
+          upload_file "$APP_APK_PATH" "$APP_APK_NAME"
+
+          if [ -n "${WEAR_APK_PATH:-}" ]; then
+            upload_file "$WEAR_APK_PATH" "$WEAR_APK_NAME"
+          fi
