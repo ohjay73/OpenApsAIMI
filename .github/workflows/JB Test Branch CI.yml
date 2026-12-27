@@ -25,6 +25,7 @@ jobs:
     env:
       GRADLE_OPTS: "-Dorg.gradle.workers.max=4"
       BRANCH_NAME: ${{ github.ref_name }}
+      GDRIVE_ROOT_FOLDER_ID: "1gagz9B7PauzPm7xfixq9ZU2wLj-yDRvw"
 
     steps:
       - name: Checkout repository
@@ -57,8 +58,11 @@ jobs:
 
             emit_masked KEYSTORE_BASE64   "$(printf '%s' "$DECODED" | cut -d'|' -f1)"
             emit_masked KEYSTORE_PASSWORD "$(printf '%s' "$DECODED" | cut -d'|' -f2)"
-            emit_masked KEY_ALIAS         "$(printf '%s' "$DECODED" | cut -d'|' -f3)"
-            emit_masked KEY_PASSWORD      "$(printf '%s' "$DECODED" | cut -d'|' -f4)"
+            emit_masked KEYSTORE_ALIAS    "$(printf '%s' "$DECODED" | cut -d'|' -f3)"
+            emit_masked KEYSTORE_KEYPASS  "$(printf '%s' "$DECODED" | cut -d'|' -f4)"
+
+            emit_masked KEY_ALIAS    "$(printf '%s' "$DECODED" | cut -d'|' -f3)"
+            emit_masked KEY_PASSWORD "$(printf '%s' "$DECODED" | cut -d'|' -f4)"
 
             echo "✅ Keystore parameters extracted from KEYSTORE_SET"
           else
@@ -123,33 +127,73 @@ jobs:
           echo "ACCESS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
           echo "✅ Access token obtained via OAuth2."
 
-      - name: Upload test file to Google Drive (pre-build check)
+      - name: Prepare Google Drive build folders
         run: |
-          SAFE_BRANCH=$(echo "$BRANCH_NAME" | tr '/' '_')
-          BUILD_TIME=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
-          VARIANT="${{ github.event.inputs.buildVariant }}"
-          TEST_NAME="${SAFE_BRANCH}_upload_test.txt"
-          TEST_PATH="$RUNNER_TEMP/$TEST_NAME"
+          python3 - <<'EOF'
+          import json, os, urllib.parse, urllib.request
+          from datetime import datetime, timezone
 
-          cat <<EOF > "$TEST_PATH"
-          GitHub Actions Google Drive Upload Test
-          Repository: ${{ github.repository }}
-          Branch: $BRANCH_NAME
-          Build Variant: $VARIANT
-          Commit: ${{ github.sha }}
-          Workflow Run: ${{ github.run_number }}
-          Timestamp: $BUILD_TIME
-          Target Folder ID: 1gagz9B7PauzPm7xfixq9ZU2wLj-yDRvw
+          token = os.environ["ACCESS_TOKEN"]
+          root_id = os.environ["GDRIVE_ROOT_FOLDER_ID"]
+          commit_sha = os.environ["GITHUB_SHA"][:7]
+          build_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+          run_folder_name = f"{build_date}_{commit_sha}"
+          parent_folder_name = "github web build"
+
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Content-Type": "application/json; charset=UTF-8",
+          }
+
+          def find_folder(name, parent_id):
+              query = (
+                  f"name = '{name}' and "
+                  f"mimeType = 'application/vnd.google-apps.folder' and "
+                  f"'{parent_id}' in parents and trashed = false"
+              )
+              url = (
+                  "https://www.googleapis.com/drive/v3/files?"
+                  + urllib.parse.urlencode({
+                      "q": query,
+                      "fields": "files(id, name)",
+                      "supportsAllDrives": "true",
+                      "includeItemsFromAllDrives": "true",
+                  })
+              )
+              req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+              with urllib.request.urlopen(req) as resp:
+                  files = json.loads(resp.read().decode("utf-8")).get("files", [])
+              return files[0]["id"] if files else None
+
+          def create_folder(name, parent_id):
+              body = json.dumps({
+                  "name": name,
+                  "mimeType": "application/vnd.google-apps.folder",
+                  "parents": [parent_id],
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  "https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id,name",
+                  data=body,
+                  headers=headers,
+                  method="POST",
+              )
+              with urllib.request.urlopen(req) as resp:
+                  return json.loads(resp.read().decode("utf-8"))["id"]
+
+          parent_id = find_folder(parent_folder_name, root_id)
+          if parent_id:
+              print(f"📁 Reusing existing folder '{parent_folder_name}' ({parent_id})")
+          else:
+              parent_id = create_folder(parent_folder_name, root_id)
+              print(f"📁 Created folder '{parent_folder_name}' ({parent_id})")
+
+          run_folder_id = create_folder(run_folder_name, parent_id)
+          print(f"📁 Created build folder '{run_folder_name}' ({run_folder_id})")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"GDRIVE_TARGET_FOLDER_ID={run_folder_id}\n")
+              env_file.write(f"GDRIVE_TARGET_FOLDER_NAME={run_folder_name}\n")
           EOF
-
-          echo "☁️ Uploading test file $TEST_NAME to Google Drive folder..."
-          METADATA="{\"name\": \"$TEST_NAME\", \"parents\": [\"1gagz9B7PauzPm7xfixq9ZU2wLj-yDRvw\"]}"
-          curl -sS --fail-with-body -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true" \
-            -H "Authorization: Bearer $ACCESS_TOKEN" \
-            -F "metadata=$METADATA;type=application/json;charset=UTF-8" \
-            -F "file=@$TEST_PATH;type=text/plain"
-          echo ""
-          echo "✅ Test file upload complete."
 
       - name: Build APK
         run: |
@@ -178,8 +222,8 @@ jobs:
 
       - name: Upload APK to Google Drive
         run: |
-          echo "☁️ Uploading $APK_NAME (branch: $BRANCH_NAME) to Google Drive folder..."
-          METADATA="{\"name\": \"$APK_NAME\", \"parents\": [\"1gagz9B7PauzPm7xfixq9ZU2wLj-yDRvw\"]}"
+          echo "☁️ Uploading $APK_NAME to 'github web build/$GDRIVE_TARGET_FOLDER_NAME'..."
+          METADATA="{\"name\": \"$APK_NAME\", \"parents\": [\"$GDRIVE_TARGET_FOLDER_ID\"]}"
           curl -sS --fail-with-body -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true" \
             -H "Authorization: Bearer $ACCESS_TOKEN" \
             -F "metadata=$METADATA;type=application/json;charset=UTF-8" \
