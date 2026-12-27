@@ -95,74 +95,33 @@ jobs:
           rm -f "$JARSIGNER_LOG" dummy.jar
           echo "✅ Keystore, alias, and key password are valid."
 
-      - name: Retrieving Google Drive access token (Service Account)
+      - name: Retrieving Google Drive access token (OAuth2)
         env:
-          SA_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
         run: |
-          echo "🔐 Requesting Google Drive access token via Service Account..."
-          python3 - <<'EOF'
-          import base64, json, os, subprocess, tempfile, time, urllib.parse, urllib.request
+          echo "🔐 Requesting Google Drive access token via OAuth2 refresh token..."
+          if [ -z "$GDRIVE_CLIENT_ID" ] || [ -z "$GDRIVE_CLIENT_SECRET" ] || [ -z "$GDRIVE_REFRESH_TOKEN" ]; then
+            echo "❌ Missing one or more secrets: GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, GDRIVE_REFRESH_TOKEN"
+            exit 1
+          fi
 
-          raw = os.environ.get("SA_JSON", "").strip()
-          if not raw:
-              raise SystemExit("❌ GDRIVE_SERVICE_ACCOUNT_JSON is empty or not available to this branch/environment.")
+          RESPONSE=$(curl -sS -X POST "https://oauth2.googleapis.com/token" \
+            -d "client_id=$GDRIVE_CLIENT_ID" \
+            -d "client_secret=$GDRIVE_CLIENT_SECRET" \
+            -d "refresh_token=$GDRIVE_REFRESH_TOKEN" \
+            -d "grant_type=refresh_token")
 
-          try:
-              sa = json.loads(raw)
-          except json.JSONDecodeError:
-              decoded = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8")
-              sa = json.loads(decoded)
+          TOKEN=$(printf '%s' "$RESPONSE" | python3 -c "import sys, json; print(json.load(sys.stdin).get('access_token', ''))")
+          if [ -z "$TOKEN" ]; then
+            echo "❌ Failed to retrieve access token. Response: $RESPONSE"
+            exit 1
+          fi
 
-          now = int(time.time())
-
-          def b64url(data: bytes) -> str:
-              return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-          header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode("utf-8"))
-          claims = b64url(json.dumps({
-              "iss": sa["client_email"],
-              "scope": "https://www.googleapis.com/auth/drive.file",
-              "aud": sa.get("token_uri", "https://oauth2.googleapis.com/token"),
-              "iat": now,
-              "exp": now + 3600,
-          }).encode("utf-8"))
-          unsigned = f"{header}.{claims}".encode("ascii")
-
-          with tempfile.NamedTemporaryFile("w", delete=False) as key_file:
-              key_file.write(sa["private_key"])
-              key_path = key_file.name
-
-          try:
-              sig = subprocess.check_output(
-                  ["openssl", "dgst", "-sha256", "-sign", key_path],
-                  input=unsigned,
-              )
-          finally:
-              os.remove(key_path)
-
-          jwt_assertion = f"{header}.{claims}.{b64url(sig)}"
-          payload = urllib.parse.urlencode({
-              "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-              "assertion": jwt_assertion,
-          }).encode("utf-8")
-
-          req = urllib.request.Request(
-              sa.get("token_uri", "https://oauth2.googleapis.com/token"),
-              data=payload,
-              headers={"Content-Type": "application/x-www-form-urlencoded"},
-          )
-          with urllib.request.urlopen(req) as resp:
-              body = json.loads(resp.read().decode("utf-8"))
-
-          token = body.get("access_token")
-          if not token:
-              raise SystemExit(f"❌ Failed to get access token: {body}")
-
-          print(f"::add-mask::{token}")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
-              env_file.write(f"ACCESS_TOKEN={token}\n")
-          print("✅ Access token obtained via Service Account.")
-          EOF
+          echo "::add-mask::$TOKEN"
+          echo "ACCESS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          echo "✅ Access token obtained via OAuth2."
 
       - name: Upload test file to Google Drive (pre-build check)
         run: |
