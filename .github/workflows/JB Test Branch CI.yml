@@ -25,16 +25,28 @@ jobs:
     env:
       GRADLE_OPTS: "-Dorg.gradle.workers.max=4"
       BRANCH_NAME: ${{ github.ref_name }}
+      GDRIVE_ROOT_FOLDER_ID: "1gagz9B7PauzPm7xfixq9ZU2wLj-yDRvw"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Load JDK version
+        run: |
+          if [ -f ".github/jdk-map.json" ]; then
+            JAVA_VERSION=$(jq -r '.default // "17"' .github/jdk-map.json)
+            echo "☕ Loaded Java version $JAVA_VERSION from .github/jdk-map.json"
+          else
+            JAVA_VERSION="17"
+            echo "ℹ️ .github/jdk-map.json not found, defaulting to Java $JAVA_VERSION"
+          fi
+          echo "JAVA_VERSION=$JAVA_VERSION" >> "$GITHUB_ENV"
+
+      - name: Set up JDK ${{ env.JAVA_VERSION }}
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: ${{ env.JAVA_VERSION }}
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -95,107 +107,180 @@ jobs:
           rm -f "$JARSIGNER_LOG" dummy.jar
           echo "✅ Keystore, alias, and key password are valid."
 
-      - name: Retrieving Google Drive access token (Service Account)
+      - name: Retrieving Google Drive access token (OAuth2)
         env:
-          SA_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
         run: |
-          echo "🔐 Requesting Google Drive access token via Service Account..."
+          echo "🔐 Requesting Google Drive access token via OAuth2 refresh token..."
+          if [ -z "$GDRIVE_CLIENT_ID" ] || [ -z "$GDRIVE_CLIENT_SECRET" ] || [ -z "$GDRIVE_REFRESH_TOKEN" ]; then
+            echo "❌ Missing one or more secrets: GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, GDRIVE_REFRESH_TOKEN"
+            exit 1
+          fi
+
+          RESPONSE=$(curl -sS -X POST "https://oauth2.googleapis.com/token" \
+            -d "client_id=$GDRIVE_CLIENT_ID" \
+            -d "client_secret=$GDRIVE_CLIENT_SECRET" \
+            -d "refresh_token=$GDRIVE_REFRESH_TOKEN" \
+            -d "grant_type=refresh_token")
+
+          TOKEN=$(printf '%s' "$RESPONSE" | python3 -c "import sys, json; print(json.load(sys.stdin).get('access_token', ''))")
+          if [ -z "$TOKEN" ]; then
+            echo "❌ Failed to retrieve access token. Response: $RESPONSE"
+            exit 1
+          fi
+
+          echo "::add-mask::$TOKEN"
+          echo "ACCESS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          echo "✅ Access token obtained via OAuth2."
+
+      - name: Prepare Google Drive build folders
+        run: |
           python3 - <<'EOF'
-          import base64, json, os, subprocess, tempfile, time, urllib.parse, urllib.request
+          import json, os, urllib.parse, urllib.request
+          from datetime import datetime, timezone
 
-          raw = os.environ.get("SA_JSON", "").strip()
-          if not raw:
-              raise SystemExit("❌ GDRIVE_SERVICE_ACCOUNT_JSON is empty or not available to this branch/environment.")
+          token = os.environ["ACCESS_TOKEN"]
+          root_id = os.environ["GDRIVE_ROOT_FOLDER_ID"]
+          safe_branch = os.environ["BRANCH_NAME"].replace("/", "_")
+          commit_sha = os.environ["GITHUB_SHA"][:7]
+          build_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-          try:
-              sa = json.loads(raw)
-          except json.JSONDecodeError:
-              decoded = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8")
-              sa = json.loads(decoded)
+          top_folder_name = "github web build"
+          branch_folder_name = safe_branch
+          run_folder_name = f"{build_date}_{commit_sha}"
 
-          now = int(time.time())
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Content-Type": "application/json; charset=UTF-8",
+          }
 
-          def b64url(data: bytes) -> str:
-              return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-          header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode("utf-8"))
-          claims = b64url(json.dumps({
-              "iss": sa["client_email"],
-              "scope": "https://www.googleapis.com/auth/drive.file",
-              "aud": sa.get("token_uri", "https://oauth2.googleapis.com/token"),
-              "iat": now,
-              "exp": now + 3600,
-          }).encode("utf-8"))
-          unsigned = f"{header}.{claims}".encode("ascii")
-
-          with tempfile.NamedTemporaryFile("w", delete=False) as key_file:
-              key_file.write(sa["private_key"])
-              key_path = key_file.name
-
-          try:
-              sig = subprocess.check_output(
-                  ["openssl", "dgst", "-sha256", "-sign", key_path],
-                  input=unsigned,
+          def find_folder(name, parent_id, contains=False):
+              op = "contains" if contains else "="
+              query = (
+                  f"name {op} '{name}' and "
+                  f"mimeType = 'application/vnd.google-apps.folder' and "
+                  f"'{parent_id}' in parents and trashed = false"
               )
-          finally:
-              os.remove(key_path)
+              url = (
+                  "https://www.googleapis.com/drive/v3/files?"
+                  + urllib.parse.urlencode({
+                      "q": query,
+                      "fields": "files(id, name)",
+                      "supportsAllDrives": "true",
+                      "includeItemsFromAllDrives": "true",
+                  })
+              )
+              req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+              with urllib.request.urlopen(req) as resp:
+                  files = json.loads(resp.read().decode("utf-8")).get("files", [])
+              return files[0] if files else None
 
-          jwt_assertion = f"{header}.{claims}.{b64url(sig)}"
-          payload = urllib.parse.urlencode({
-              "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-              "assertion": jwt_assertion,
-          }).encode("utf-8")
+          def create_folder(name, parent_id):
+              body = json.dumps({
+                  "name": name,
+                  "mimeType": "application/vnd.google-apps.folder",
+                  "parents": [parent_id],
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  "https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id,name",
+                  data=body,
+                  headers=headers,
+                  method="POST",
+              )
+              with urllib.request.urlopen(req) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
 
-          req = urllib.request.Request(
-              sa.get("token_uri", "https://oauth2.googleapis.com/token"),
-              data=payload,
-              headers={"Content-Type": "application/x-www-form-urlencoded"},
+          def get_or_create(name, parent_id, match_substring=None):
+              if match_substring:
+                  existing = find_folder(match_substring, parent_id, contains=True)
+              else:
+                  existing = find_folder(name, parent_id, contains=False)
+              if existing:
+                  print(f"📁 Reusing existing folder '{existing['name']}' ({existing['id']})")
+                  return existing["id"], existing["name"]
+              created = create_folder(name, parent_id)
+              print(f"📁 Created folder '{created['name']}' ({created['id']})")
+              return created["id"], created["name"]
+
+          top_id, _ = get_or_create(top_folder_name, root_id)
+          branch_id, _ = get_or_create(branch_folder_name, top_id)
+          run_folder_id, actual_run_folder_name = get_or_create(
+              run_folder_name, branch_id, match_substring=commit_sha
           )
-          with urllib.request.urlopen(req) as resp:
-              body = json.loads(resp.read().decode("utf-8"))
 
-          token = body.get("access_token")
-          if not token:
-              raise SystemExit(f"❌ Failed to get access token: {body}")
-
-          print(f"::add-mask::{token}")
+          folder_path = f"{top_folder_name}/{branch_folder_name}/{actual_run_folder_name}"
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
-              env_file.write(f"ACCESS_TOKEN={token}\n")
-          print("✅ Access token obtained via Service Account.")
+              env_file.write(f"GDRIVE_TARGET_FOLDER_ID={run_folder_id}\n")
+              env_file.write(f"GDRIVE_TARGET_FOLDER_NAME={folder_path}\n")
           EOF
 
       - name: Build APK
         run: |
           VARIANT="${{ github.event.inputs.buildVariant }}"
           TASK="assemble$(tr '[:lower:]' '[:upper:]' <<< ${VARIANT:0:1})${VARIANT:1}"
-          echo "🔨 Running ./gradlew $TASK on branch '$BRANCH_NAME' with 4 workers..."
-          ./gradlew "$TASK" \
-            -Dorg.gradle.workers.max=4 \
-            -Pandroid.injected.signing.store.file="$KEYSTORE_PATH" \
-            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
-            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
-            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+          echo "🔨 Running ./gradlew :app:$TASK on branch '$BRANCH_NAME' with 4 workers..."
 
-      - name: Find built APK
+          if [ "$VARIANT" = "fullRelease" ]; then
+            echo "⌚ fullRelease selected — also building :wear:assembleFullRelease..."
+            ./gradlew ":app:$TASK" ":wear:assembleFullRelease" \
+              -Dorg.gradle.workers.max=4 \
+              -Pandroid.injected.signing.store.file="$KEYSTORE_PATH" \
+              -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+          else
+            ./gradlew ":app:$TASK" \
+              -Dorg.gradle.workers.max=4 \
+              -Pandroid.injected.signing.store.file="$KEYSTORE_PATH" \
+              -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
+          fi
+
+      - name: Find built APKs
         run: |
-          APK_PATH=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
-          if [ -z "$APK_PATH" ]; then
-            echo "❌ No APK found!"
+          SAFE_BRANCH=$(echo "$BRANCH_NAME" | tr '/' '_')
+          VARIANT="${{ github.event.inputs.buildVariant }}"
+
+          APP_APK=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -z "$APP_APK" ]; then
+            echo "❌ No app APK found!"
             exit 1
           fi
-          ORIG_NAME=$(basename "$APK_PATH")
-          SAFE_BRANCH=$(echo "$BRANCH_NAME" | tr '/' '_')
-          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
-          echo "APK_NAME=${SAFE_BRANCH}_${ORIG_NAME}" >> "$GITHUB_ENV"
-          echo "✅ Found APK: $APK_PATH (will upload as ${SAFE_BRANCH}_${ORIG_NAME})"
+          echo "APP_APK_PATH=$APP_APK" >> "$GITHUB_ENV"
+          echo "APP_APK_NAME=${SAFE_BRANCH}_$(basename "$APP_APK")" >> "$GITHUB_ENV"
+          echo "✅ Found app APK: $APP_APK"
 
-      - name: Upload APK to Google Drive
+          if [ "$VARIANT" = "fullRelease" ]; then
+            WEAR_APK=$(find wear/build/outputs/apk -name "*.apk" | head -n 1)
+            if [ -z "$WEAR_APK" ]; then
+              echo "❌ No wear APK found!"
+              exit 1
+            fi
+            echo "WEAR_APK_PATH=$WEAR_APK" >> "$GITHUB_ENV"
+            echo "WEAR_APK_NAME=${SAFE_BRANCH}_$(basename "$WEAR_APK")" >> "$GITHUB_ENV"
+            echo "✅ Found wear APK: $WEAR_APK"
+          fi
+
+      - name: Upload APKs to Google Drive
         run: |
-          echo "☁️ Uploading $APK_NAME (branch: $BRANCH_NAME) to Google Drive..."
-          METADATA="{\"name\": \"$APK_NAME\"}"
-          curl -sS -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart" \
-            -H "Authorization: Bearer $ACCESS_TOKEN" \
-            -F "metadata=$METADATA;type=application/json;charset=UTF-8" \
-            -F "file=@$APK_PATH;type=application/vnd.android.package-archive"
-          echo ""
-          echo "✅ Upload complete."
+          upload_file() {
+            local file_path="$1"
+            local file_name="$2"
+            echo "☁️ Uploading $file_name to '$GDRIVE_TARGET_FOLDER_NAME'..."
+            METADATA="{\"name\": \"$file_name\", \"parents\": [\"$GDRIVE_TARGET_FOLDER_ID\"]}"
+            curl -sS --fail-with-body -X POST "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true" \
+              -H "Authorization: Bearer $ACCESS_TOKEN" \
+              -F "metadata=$METADATA;type=application/json;charset=UTF-8" \
+              -F "file=@$file_path;type=application/vnd.android.package-archive"
+            echo ""
+            echo "✅ Uploaded $file_name."
+          }
+
+          upload_file "$APP_APK_PATH" "$APP_APK_NAME"
+
+          if [ -n "${WEAR_APK_PATH:-}" ]; then
+            upload_file "$WEAR_APK_PATH" "$WEAR_APK_NAME"
+          fi
